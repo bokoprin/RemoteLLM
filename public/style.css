@@ -80,6 +80,10 @@ summary { cursor: pointer; overflow-wrap: anywhere; }
 .turn p { margin: .45em 0; }
 .turn blockquote { margin-left: 0; padding-left: .7em; border-left: 3px solid var(--border); }
 .turn .plain { white-space: pre-wrap; }
+.table-scroll { max-width: 100%; overflow-x: auto; margin: .55rem 0; }
+.turn table { border-collapse: collapse; }
+.turn td, .turn th { padding: .4rem .55rem; text-align: left; border: 1px solid var(--border); }
+.turn th { background: #f0f5f7; }
 .copy { display: block; min-height: 32px; font-size: .78rem; margin-top: .35rem; padding: .2rem .45rem; }
 .timeline { color: var(--muted); font-size: .84rem; margin: 0; }
 .timeline.error { color: #9b3028; }
@@ -109,6 +113,7 @@ dialog::backdrop { background: #13263780; }
 dialog form, dialog .settings { display: grid; gap: .6rem; }
 dialog p { margin: .2rem 0; }
 .visually-hidden { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; white-space: nowrap; }
+@media (min-width: 701px) { #sessions-back { display: none; } }
 @media (max-width: 700px) {
   .topbar { padding: .5rem .65rem; gap: .45rem; min-height: 55px; flex-wrap: wrap; }
   .brand { font-size: 1rem; gap: .35rem; }

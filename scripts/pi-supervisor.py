@@ -15,6 +15,8 @@ def report(state):
 
 def main():
     lease, executable, *args = sys.argv[1:]
+    if not os.path.isabs(executable):
+        raise ValueError("The configured Pi executable must have an absolute path")
     libc = ctypes.CDLL(None, use_errno=True)
     if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
         raise OSError(ctypes.get_errno(), "prctl")
@@ -26,7 +28,7 @@ def main():
             return 74
         env = dict(os.environ)
         env["PATH"] = os.path.dirname(executable) + ":" + env.get("PATH", "")
-        child = subprocess.Popen([executable, *args], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env)
+        child = subprocess.Popen([executable, *args], stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr, env=env, shell=False)
 
         def terminate(signum, frame):
             if child.poll() is None:

@@ -77,7 +77,7 @@ export class Runtime {
         continue;
       }
       this.waiting.splice(i, 1);
-      const run = { ...entry, dialog: null, accepting: false, stop: false, activeTools: new Set() };
+      const run = { ...entry, dialog: null, accepting: false, stop: false, activeTools: new Map() };
       this.store.state(run.session.id, 'running', 'Pi を起動しています。', 1);
       this.runs.set(run.session.id, run);
       reserved.push({ root: run.session.root });
@@ -110,7 +110,8 @@ export class Runtime {
           !sameUrl(state.model?.baseUrl, this.config.pi.baseUrl)) {
         throw new Error('Pi のプロバイダー、モデルまたは接続先が設定値と一致しません。');
       }
-      if (!state.sessionId || state.sessionFile !== run.pi.sessionFile || (session.pi_id && session.pi_id !== state.sessionId)) {
+      if (!state.sessionId || state.sessionFile !== run.pi.sessionFile ||
+          (session.pi_id && session.pi_id !== state.sessionId && (run.pi.sessionExists?.() ?? true))) {
         throw new Error('Pi の保存済みセッションが登録内容と一致しません。');
       }
       this.store.run('UPDATE sessions SET pi_id=? WHERE id=?', state.sessionId, session.id);
@@ -185,6 +186,7 @@ export class Runtime {
     }
     const run = this.runs.get(session.id);
     if (!run) throw new Problem(409, '停止対象の実行がありません。');
+    if (run.terminal) throw new Problem(409, 'Pi は処理を終えています。残存プロセスの終了を確認中です。');
     run.stop = true;
     run.accepting = false;
     this.store.state(session.id, 'stopping', 'Pi の停止と作業プロセスの終了を待っています。', 1);
@@ -201,6 +203,7 @@ export class Runtime {
       await run.pi.call('clear_queue');
       if (run.dialog) {
         const { id } = run.dialog;
+        clearTimeout(run.dialogClock);
         run.dialog = null;
         this.store.event(run.session.id, 'dialog_clear', { id });
         await run.pi.write({ type: 'extension_ui_response', id, cancelled: true });
@@ -219,7 +222,8 @@ export class Runtime {
   answer(session, request, answer) {
     const run = this.runs.get(session.id);
     const dialog = run?.dialog;
-    if (!dialog || dialog.id !== answer.dialog || run.stop || session.state !== 'waiting') {
+    if (!dialog || dialog.id !== answer.dialog || run.stop || session.state !== 'waiting' ||
+        (dialog.deadline && Date.now() >= dialog.deadline)) {
       throw new Problem(409, 'この入力要求は終了または回答済みです。');
     }
     const response = { type: 'extension_ui_response', id: dialog.id };
@@ -228,6 +232,7 @@ export class Runtime {
     else if (dialog.method === 'select' && Number.isInteger(answer.value) && run.options?.[answer.value] !== undefined) response.value = run.options[answer.value];
     else if (['input', 'editor'].includes(dialog.method) && typeof answer.value === 'string' && answer.value.length <= 16_000) response.value = answer.value;
     else throw new Problem(400, '入力形式が無効です。');
+    clearTimeout(run.dialogClock);
     run.dialog = null;
     this.store.event(session.id, 'dialog_clear', { id: dialog.id });
     this.store.state(session.id, 'running', '入力を Pi に送信しています。', 1);
@@ -278,7 +283,7 @@ export class Runtime {
       const call = redact(message.toolCallId, 140);
       const tool = redact(message.toolName, 200);
       if (type === 'tool_execution_start') {
-        run.activeTools.add(call);
+        run.activeTools.set(call, tool);
         this.store.event(id, 'tool', { call, tool, phase: 'start', args: redact(JSON.stringify(message.args), 10_000) });
       } else if (type === 'tool_execution_end') {
         run.activeTools.delete(call);
@@ -303,9 +308,17 @@ export class Runtime {
           return;
         }
         run.options = Array.isArray(message.options) ? message.options.filter(value => typeof value === 'string').slice(0, 60) : [];
+        const timeout = Number.isInteger(message.timeout) && message.timeout > 0 ? Math.min(message.timeout, 2_147_483_647) : null;
         run.dialog = { id: message.id, method: message.method, title: redact(message.title), message: redact(message.message),
           options: run.options.map(value => redact(value, 1000)),
-          placeholder: redact(message.placeholder, 500), prefill: redact(message.prefill, 12_000) };
+          placeholder: redact(message.placeholder, 500), prefill: redact(message.prefill, 12_000),
+          deadline: timeout ? Date.now() + timeout : null };
+        if (timeout) run.dialogClock = setTimeout(() => {
+          if (run.dialog?.id !== message.id || run.stop) return;
+          run.dialog = null;
+          this.store.event(id, 'dialog_clear', { id: message.id });
+          this.store.state(id, 'running', '入力要求の回答期限を過ぎました。', 1);
+        }, timeout);
         this.store.event(id, 'dialog', run.dialog);
         this.store.state(id, 'waiting', 'Pi が入力を待っています。', 1);
         void this.notify(run.session, 'waiting');
@@ -344,8 +357,10 @@ export class Runtime {
   closed(run, result) {
     if (this.runs.get(run.session.id) !== run) return;
     const state = run.terminal ?? ['interrupted', 'Pi が完了イベントを返さずに終了しました。'];
-    if ((result.supervised && !result.drained) || run.activeTools.size || (!result.supervised && state[0] === 'stopped')) {
+    if ((result.supervised && !result.drained) || (!result.supervised && (state[0] === 'stopped' || run.activeTools.size))) {
       this.finish(run, 'interrupted', '残存プロセスの終了を確認できません。作業フォルダはロックされたままです。', 1);
+    } else if (run.activeTools.size && state[0] === 'complete') {
+      this.finish(run, 'interrupted', 'Pi は終了しましたが、ツールの終了結果を取得できませんでした。');
     } else if (result.code && ['complete', 'stopped'].includes(state[0])) {
       this.finish(run, 'failed', `Pi の終了コード ${result.code}。`);
     } else this.finish(run, state[0], state[1]);
@@ -354,9 +369,12 @@ export class Runtime {
   finish(run, state, reason, unresolved = 0) {
     if (this.runs.get(run.session.id) !== run) return;
     this.runs.delete(run.session.id);
+    clearTimeout(run.dialogClock);
     this.flush(run);
     this.store.transaction(() => {
+      for (const [call, tool] of run.activeTools) this.store.event(run.session.id, 'tool', { call, tool, phase: 'unknown' });
       this.store.event(run.session.id, 'dialog_clear', {});
+      if (run.pi?.sessionExists?.() === false) this.store.run('UPDATE sessions SET pi_id=NULL WHERE id=?', run.session.id);
       this.store.state(run.session.id, state, reason, unresolved);
       const request = JSON.parse(this.store.get('SELECT result FROM requests WHERE id=?', run.id)?.result ?? '{}');
       if (['queued', 'sending'].includes(request.delivery)) {

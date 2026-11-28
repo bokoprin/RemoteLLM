@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { request as httpRequest } from 'node:http';
 import { createServer as reservePort } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -129,13 +130,34 @@ test('未認証・権限外・失効・オリジン・ジャンクションを�
   assert.equal(readFileSync(join(folder, 'keep.txt'), 'utf8'), 'keep');
 });
 
+test('HTTPSプロキシの接続形を受け付け、Funnelと外部の管理端末登録を拒否する', async t => {
+  const app = await fixture(t);
+  const target = new URL(app.config.publicOrigin);
+  const headers = { Host: target.host, Origin: target.origin, 'Content-Type': 'application/json' };
+  const trusted = { 'X-Forwarded-Host': target.host, 'X-Forwarded-Proto': 'https' };
+  const admin = app.store.issue('Local', { manage: true, control: true, projects: '*' });
+  const control = app.store.issue('Phone', { control: true, projects: [] });
+  const pair = (code, extra = {}) => new Promise((resolve, reject) => {
+    const request = httpRequest(app.config.localOrigin + '/api/pair', { method: 'POST', headers: { ...headers, ...extra } }, response => {
+      response.resume();
+      resolve({ status: response.statusCode, cookie: response.headers['set-cookie']?.[0] });
+    });
+    request.on('error', reject);
+    request.end(JSON.stringify({ code }));
+  });
+  assert.equal((await pair(control.code)).status, 403);
+  assert.equal((await pair(control.code, { ...trusted, 'Tailscale-Funnel-Request': '?1' })).status, 403);
+  assert.equal((await pair(admin.code, trusted)).status, 403);
+  const response = await pair(control.code, trusted);
+  assert.equal(response.status, 200);
+  assert.match(response.cookie, /; HttpOnly; SameSite=Strict; Max-Age=2592000; Secure$/);
+});
+
 test('複数端末の受付・同時送信・直列化・承認・停止・復元', async t => {
   const worker = fake();
   const app = await fixture(t, 'dev', worker);
-  const base = mkdirSync(join(app.directory, 'base'));
   const folders = ['base', 'other'].map(name => join(app.directory, name));
-  assert.equal(base, undefined);
-  mkdirSync(folders[1]);
+  for (const folder of folders) mkdirSync(folder);
   const [project, other] = folders.map(folder => registerProject(app.store, safeDirectory(folder), safeDirectory(folder), folder));
   const pc = (await app.login('PC', { projects: '*', control: true })).request;
   const phone = (await app.login('スマホ', { projects: '*', control: true })).request;
@@ -170,6 +192,11 @@ test('複数端末の受付・同時送信・直列化・承認・停止・復�
     phone(first + '/answer', command({ dialog, confirmed: true })),
   ]);
   assert.deepEqual(votes.map(vote => vote.code).sort(), [202, 409]);
+  assert.equal(agent.answers.length, 1);
+  const expiring = randomUUID();
+  agent.emit({ type: 'extension_ui_request', id: expiring, method: 'confirm', title: '有効期限つき', timeout: 35 });
+  await eventually('回答期限が反映される', async () => (await pc(first + '/history')).data.session.pending === null);
+  assert.equal((await phone(first + '/answer', command({ dialog: expiring, confirmed: true }))).code, 409);
   assert.equal(agent.answers.length, 1);
   agent.hold = true;
   assert.equal((await phone(first + '/stop', command({ run }))).code, 202);
@@ -249,4 +276,53 @@ test('GPU中継は端末認証・明示確認・二重起動抑制・推論準�
   assert.equal(ready, true);
   assert.equal(packets, 1);
   assert.equal((await first('/api/request/' + power.request)).data.delivery, 'ready');
+});
+
+test('GPU中継が応答しないとタイムアウトとなり、失効端末から操作できない', async t => {
+  const app = await fixture(t, 'wake', {
+    config: { gpu: { model: pi.model, deadlineMs: 100 } },
+    probe: async () => ({ phase: 'unreachable', detail: '疎通なし' }),
+    magicPacket: async () => {},
+  });
+  const device = await app.login('PC', { wake: true });
+  const action = command({ confirm: true });
+  assert.equal((await device.request('/api/power/start', action)).code, 202);
+  const result = await eventually('到達不能をタイムアウトとして保持', async () => {
+    const phase = (await device.request('/api/request/' + action.request)).data.delivery;
+    return phase === 'timeout' && phase;
+  });
+  assert.equal(result, 'timeout');
+  app.store.run('UPDATE devices SET revoked=1 WHERE id=?', device.id);
+  assert.equal((await device.request('/api/power/start', command({ confirm: true }))).code, 401);
+});
+
+test('WindowsローカルHTTPで受付と別クライアントへの状態反映を計測する', async t => {
+  const worker = fake();
+  const app = await fixture(t, 'dev', worker);
+  const folder = safeDirectory(app.directory);
+  const project = registerProject(app.store, folder, folder, '計測');
+  const sender = (await app.login('送信', { projects: [project], control: true })).request;
+  const watcher = (await app.login('観測', { projects: [project], control: false })).request;
+  const results = [];
+  for (let i = 0; i < 20; i++) {
+    const id = (await sender('/api/session', command({ project, title: '計測' }))).data.target;
+    const endpoint = '/api/session/' + id;
+    const event = watcher(endpoint + '/history?after=0&wait');
+    await wait(12);
+    const time = performance.now();
+    const response = await sender(endpoint + '/instruction', command({ mode: 'start', text: '計測' }));
+    const acknowledged = performance.now() - time;
+    assert.equal(response.code, 202);
+    const update = await event;
+    const reflected = performance.now() - time;
+    assert.ok(update.data.events.some(record => record.kind === 'state' && record.body.state === 'queued'));
+    results.push({ acknowledged, reflected });
+    const agent = await eventually('計測用Piが起動する', () => worker.agents.get(id));
+    agent.settle();
+    await eventually('計測用Piが終了する', () => !app.runtime.runs.has(id));
+  }
+  for (const name of ['acknowledged', 'reflected']) {
+    const values = results.map(result => result[name]).sort((a, b) => a - b);
+    t.diagnostic(name + ' p50=' + values[9].toFixed(1) + 'ms p95=' + values[18].toFixed(1) + 'ms');
+  }
 });

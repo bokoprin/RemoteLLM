@@ -1,9 +1,9 @@
-import { randomUUID } from 'node:crypto';
+import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
-import { activeStates, idPattern, Problem, stamp, token } from './store.mjs';
+import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
 import { Runtime } from './runtime.mjs';
 import { registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
@@ -90,6 +90,11 @@ export function createApp(config, store, options = {}) {
   async function route(req, res) {
     const origin = expected.get(req.headers.host);
     if (!origin || !req.url?.startsWith('/') || req.url.startsWith('//') || req.url.includes('\\')) throw new Problem(403, '接続先が許可されていません。');
+    if (req.headers['tailscale-funnel-request'] ||
+        (origin === config.publicOrigin && (req.headers['x-forwarded-proto'] !== 'https' || req.headers['x-forwarded-host'] !== req.headers.host))) {
+      throw new Problem(403, '許可された tailnet の HTTPS 経路から接続してください。');
+    }
+    if (origin === config.publicOrigin) res.setHeader('Strict-Transport-Security', 'max-age=86400');
     if (!['GET', 'POST'].includes(req.method)) throw new Problem(405, 'HTTP メソッドに対応していません。');
     if (req.method === 'POST' && req.headers.origin !== origin) throw new Problem(403, '同一オリジンから操作してください。');
     const url = new URL(req.url, origin);
@@ -97,6 +102,13 @@ export function createApp(config, store, options = {}) {
     const path = url.pathname;
     const local = origin === config.localOrigin && !req.headers['tailscale-user-login'] && !req.headers['x-forwarded-host'] &&
       !req.headers['x-forwarded-proto'] && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
+    if (req.method === 'POST' && path === '/internal/stop') {
+      if (!local || !options.stopSecret || !timingSafeEqual(Buffer.from(hash(req.headers.authorization ?? '')),
+        Buffer.from(hash('Bearer ' + options.stopSecret)))) throw new Problem(404, '操作が見つかりません。');
+      send(res, 202, { stopping: true });
+      setImmediate(options.stop);
+      return;
+    }
     if (req.method === 'GET' && staticFiles.has(path)) {
       const [content, type] = staticFiles.get(path);
       res.writeHead(200, { ...headers, 'Content-Type': type });

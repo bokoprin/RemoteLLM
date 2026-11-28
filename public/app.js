@@ -49,23 +49,33 @@ function connection(online, label) {
   connected = online;
   $('connection').classList.toggle('online', online);
   $('connection').textContent = label ?? (online ? '接続中' : 'ホストに接続できません');
+  if (home?.role === 'wake') $('power-start').disabled = !online || Boolean(home.power.active) || home.power.phase === 'ready';
   controls();
 }
 
 async function api(route, data, signal) {
+  const deadline = new AbortController();
+  const abort = () => deadline.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 17_000);
   let response;
+  let result;
   try {
     response = await fetch(route, {
       method: data === undefined ? 'GET' : 'POST',
       headers: data === undefined ? {} : { 'Content-Type': 'application/json' },
       body: data === undefined ? undefined : JSON.stringify(data),
-      cache: 'no-store', signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(17_000)]) : AbortSignal.timeout(17_000),
+      cache: 'no-store', signal: deadline.signal,
     });
+    result = await response.json();
   } catch (error) {
     if (signal?.aborted) throw error;
     throw new Error('ホストとの通信が途切れました。', { cause: error });
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
   }
-  const result = await response.json();
   if (!response.ok) throw Object.assign(new Error(result.error), { status: response.status });
   return result;
 }
@@ -301,6 +311,25 @@ function markdown(text) {
           list.append(line);
         }
         parent.append(list);
+      } else if (token.type === 'table') {
+        const frame = node('div', undefined, 'table-scroll');
+        const table = node('table');
+        const head = node('thead');
+        const body = node('tbody');
+        const addRow = (section, cells, cellTag) => {
+          const row = node('tr');
+          for (const cell of cells) {
+            const column = node(cellTag);
+            append(column, cell.tokens);
+            row.append(column);
+          }
+          section.append(row);
+        };
+        addRow(head, token.header, 'th');
+        for (const row of token.rows) addRow(body, row, 'td');
+        table.append(head, body);
+        frame.append(table);
+        parent.append(frame);
       } else if (token.type === 'link') {
         const anchor = node('span');
         append(anchor, token.tokens);
@@ -358,7 +387,8 @@ function renderEvent(event, target = $('entries'), memory = tools) {
       memory.set(b.call, tool);
     }
     const [title, facts, output] = tool.children;
-    title.textContent = b.tool + ' · ' + (b.phase !== 'end' ? '実行中' : b.failed ? '失敗' : '完了');
+    const phase = b.phase === 'unknown' ? '終了結果不明' : b.phase !== 'end' ? '実行中' : b.failed ? '失敗' : '完了';
+    title.textContent = b.tool + ' · ' + phase;
     if (b.args && !tool.querySelector('pre.args')) {
       const args = node('pre', b.args, 'args');
       tool.append(args);
@@ -390,6 +420,7 @@ function renderDialog(dialog) {
   if (!dialog) return;
   panel.append(node('h2', dialog.title || 'Pi からの入力要求'));
   if (dialog.message) panel.append(node('p', dialog.message));
+  if (dialog.deadline) panel.append(node('p', '回答期限 ' + new Date(dialog.deadline).toLocaleTimeString()));
   if (!home?.control) { panel.append(node('p', 'この端末は閲覧専用です。')); return; }
   const form = node('form');
   const respond = response => act(async () => {

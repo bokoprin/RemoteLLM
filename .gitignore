@@ -1,5 +1,9 @@
 node_modules/
 *.sqlite*
 config.local.json
+config.wake.local.json
+manager-control
+manager.pid
 test-output/
+export/
 __pycache__/

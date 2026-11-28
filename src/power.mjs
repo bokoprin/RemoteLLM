@@ -103,7 +103,11 @@ export class Power {
     this.check = check;
     this.send = send;
     this.current = store.setting('power', { phase: 'unknown', detail: 'GPU の状態は未確認です。' });
-    if (this.current.active) this.update('interrupted', '中継を再起動しました。WoL の再送は行いません。');
+    if (this.current.active) {
+      const request = store.setting('powerRequest', null);
+      if (request) store.result(request, { delivery: 'interrupted' });
+      this.update('interrupted', '中継を再起動しました。WoL の再送は行いません。');
+    }
     this.nextRefresh = 0;
   }
 
@@ -131,6 +135,7 @@ export class Power {
       throw new Problem(429, '起動要求の間隔が短すぎます。少し待って状態を確認してください。');
     }
     this.store.save('powerLastStart', Date.now());
+    this.store.save('powerRequest', id);
     this.update('accepted', '起動要求を受け付けました。現在の状態を確認しています。', true);
     queueMicrotask(() => { void this.run(device, id); });
     return { delivery: 'accepted' };

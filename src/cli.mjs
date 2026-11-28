@@ -1,8 +1,9 @@
-import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from './config.mjs';
 import { registerProject, removeProject, safeDirectory, treeRoot } from './projects.mjs';
-import { idPattern, Store } from './store.mjs';
+import { idPattern, Store, token } from './store.mjs';
 import { checkLease, verifyPi } from './pi.mjs';
 import { createApp } from './server.mjs';
 
@@ -13,7 +14,7 @@ const [command, ...args] = argv;
 
 function usage() {
   console.log(`node src/cli.mjs --config config.local.json <command>
-  serve | doctor
+  serve | stop | status | doctor
   project-add <フォルダ> [名前] | projects | project-remove <ID> --confirmed
   device-issue <名前> <admin|control|read|wake> [プロジェクトID ... | '*']
   devices | device-revoke <ID> --confirmed
@@ -28,36 +29,33 @@ function activePid(pid) {
   } catch (error) { return error.code !== 'ESRCH'; }
 }
 
-function acquire(data) {
-  const path = join(data, 'manager.pid');
-  let fd;
-  for (let attempt = 0; attempt < 2 && fd === undefined; attempt++) {
-    try { fd = openSync(path, 'wx', 0o600); } catch (error) {
-      if (error.code !== 'EEXIST') throw error;
-      const owner = Number(readFileSync(path, 'utf8').trim());
-      if (!Number.isSafeInteger(owner) || owner < 2 || activePid(owner)) throw new Error('同じデータディレクトリで実行管理が起動済みです。');
-      unlinkSync(path);
-    }
+function acquire(data, controlFile) {
+  const lock = new DatabaseSync(join(data, 'manager-lock.sqlite'));
+  try {
+    lock.exec('BEGIN EXCLUSIVE');
+  } catch (error) {
+    lock.close();
+    if (error.errcode === 5) throw new Error('同じデータディレクトリで実行管理が起動済みです。');
+    throw error;
   }
-  if (fd === undefined) throw new Error('実行管理のロックを取得できません。');
-  try { writeFileSync(fd, String(process.pid)); } finally { closeSync(fd); }
-  return () => unlinkSync(path);
+  const pidFile = join(data, 'manager.pid');
+  writeFileSync(pidFile, String(process.pid), { mode: 0o600 });
+  return () => {
+    for (const file of [controlFile, pidFile]) if (existsSync(file)) unlinkSync(file);
+    lock.close();
+  };
 }
 
 async function main() {
   if (!command || command === 'help') { usage(); return; }
   const config = loadConfig(configuration);
   const store = new Store(config.data);
+  const controlFile = join(config.data, 'manager-control');
   if (command === 'serve') {
-    const release = acquire(config.data);
+    const release = acquire(config.data, controlFile);
     process.once('exit', release);
     if (config.role === 'dev') await verifyPi(config.pi);
-    const { server, runtime } = createApp(config, store);
-    await new Promise((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(config.port, '127.0.0.1', resolve);
-    });
-    console.log(`RemoteLLM ${config.role}: ${config.localOrigin}`);
+    const stopSecret = token();
     let stopping = false;
     const shutdown = () => {
       if (stopping) return;
@@ -72,8 +70,32 @@ async function main() {
         }
       }, 200);
     };
+    const { server, runtime } = createApp(config, store, { stopSecret, stop: shutdown });
+    await new Promise((resolve, reject) => {
+      server.once('error', reject);
+      server.listen(config.port, '127.0.0.1', resolve);
+    });
+    writeFileSync(controlFile, stopSecret, { mode: 0o600 });
+    console.log(`RemoteLLM ${config.role}: ${config.localOrigin}`);
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
+    return;
+  }
+  if (command === 'status') {
+    const pidFile = join(config.data, 'manager.pid');
+    const pid = existsSync(pidFile) ? Number(readFileSync(pidFile, 'utf8')) : 0;
+    console.log(Number.isSafeInteger(pid) && pid >= 2 && activePid(pid) ? `実行管理のプロセスが稼働中（PID ${pid}）` : '実行管理は停止しています。');
+    return;
+  }
+  if (command === 'stop') {
+    if (!existsSync(controlFile)) throw new Error('実行管理の停止鍵が見つかりません。');
+    const response = await fetch(config.localOrigin + '/internal/stop', {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(4000),
+      headers: { Origin: config.localOrigin, Authorization: 'Bearer ' + readFileSync(controlFile, 'utf8').trim() },
+    });
+    await response.body?.cancel().catch(() => {});
+    if (response.status !== 202) throw new Error('停止要求を受理できませんでした。');
+    console.log('実行管理の停止要求を受け付けました。status で終了を確認できます。');
     return;
   }
   if (command === 'doctor') {

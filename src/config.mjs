@@ -40,7 +40,9 @@ export function loadConfig(file) {
   if (role === 'dev') {
     const pi = raw.pi;
     if (!pi || !['native', 'wsl'].includes(pi.mode) ||
-        typeof pi.executable !== 'string' || !pi.provider || !pi.model) {
+        typeof pi.executable !== 'string' || !pi.provider || !pi.model ||
+        (pi.mode === 'wsl' && !pi.executable.startsWith('/')) ||
+        (pi.args !== undefined && (!Array.isArray(pi.args) || pi.args.some(arg => typeof arg !== 'string')))) {
       throw new Error('Pi の実行モード、実行ファイル、プロバイダー、モデルを指定してください。');
     }
     if (pi.mode === 'native' && process.platform === 'win32' && !Array.isArray(pi.args)) {

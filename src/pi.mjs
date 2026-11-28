@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -12,7 +12,7 @@ function wslPrefix(config) {
   return config.distribution ? ['--distribution', config.distribution] : [];
 }
 
-async function wslPath(config, path) {
+export async function wslPath(config, path) {
   const { stdout } = await exec('wsl.exe', [...wslPrefix(config), '--exec', '/usr/bin/wslpath', '-a', '-u', path],
     { windowsHide: true, timeout: 10_000 });
   const value = stdout.trim();
@@ -52,7 +52,9 @@ export async function launchPi(config, data, session, handlers) {
       await wslPath(config, supervisor), `${base}/${session.id}.lease`, config.executable, ...args],
     { windowsHide: true, stdio: 'pipe' })
     : spawn(config.executable, args, { cwd: session.path, windowsHide: true, stdio: 'pipe' });
-  return new PiConnection(child, handlers, sessionFile, wsl);
+  const connection = new PiConnection(child, handlers, sessionFile, wsl);
+  connection.sessionExists = () => existsSync(join(directory, `${session.id}.jsonl`));
+  return connection;
 }
 
 class PiConnection {

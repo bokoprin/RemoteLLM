@@ -669,12 +669,31 @@ $('signout').onclick = () => {
     signedOut();
   });
 };
-window.addEventListener('online', () => { void refresh(); });
-window.addEventListener('offline', () => connection(false));
-window.addEventListener('focus', () => { void refresh(); });
+function takeLauncherCode() {
+  if (location.protocol !== 'http:' || location.hostname !== '127.0.0.1') return null;
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  if (!fragment.has('launcher')) return null;
+  const code = fragment.get('launcher');
+  const clean = new URL(location.href);
+  clean.hash = '';
+  history.replaceState(null, '', clean);
+  return /^[\w-]{43}$/.test(code) ? code : null;
+}
+
 void (async () => {
+  const launchCode = takeLauncherCode();
+  await refresh();
+  if (launchCode && connected && !home?.manage) {
+    try {
+      await api('/api/pair', { code: launchCode });
+      await refresh();
+    } catch (error) { notice(error.message + ' RemoteLLM.exe から開き直してください。'); }
+  }
+  window.addEventListener('online', () => { void refresh(); });
+  window.addEventListener('offline', () => connection(false));
+  window.addEventListener('focus', () => { void refresh(); });
   while (true) {
-    await refresh();
     await new Promise(resolve => setTimeout(resolve, 2000));
+    await refresh();
   }
 })();

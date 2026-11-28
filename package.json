@@ -9,6 +9,7 @@
   "scripts": {
     "start": "node src/cli.mjs serve",
     "build": "node scripts/check.mjs",
+    "build:launcher": "powershell -NoProfile -File scripts/build-launcher.ps1",
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {

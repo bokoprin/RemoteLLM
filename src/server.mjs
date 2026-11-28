@@ -8,6 +8,7 @@ import { Runtime } from './runtime.mjs';
 import { registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
 import { Power } from './power.mjs';
+import { launcherCodePattern, launchSignature, matchingSignature } from './launcher-auth.mjs';
 
 const secret = 'remotellm_device';
 const assets = {
@@ -102,6 +103,16 @@ export function createApp(config, store, options = {}) {
     const path = url.pathname;
     const local = origin === config.localOrigin && !req.headers['tailscale-user-login'] && !req.headers['x-forwarded-host'] &&
       !req.headers['x-forwarded-proto'] && !req.headers['x-forwarded-for'] && !req.headers.forwarded;
+    if (req.method === 'POST' && path === '/internal/launch') {
+      if (!local || wake || !options.stopSecret) throw new Problem(404, '操作が見つかりません。');
+      const { nonce } = await body(req);
+      if (typeof nonce !== 'string' || !launcherCodePattern.test(nonce) ||
+          !matchingSignature(req.headers['x-remotellm-launch'], launchSignature(options.stopSecret, 'request', nonce))) {
+        throw new Problem(404, '操作が見つかりません。');
+      }
+      const code = store.issueLauncher();
+      return send(res, 200, { code, signature: launchSignature(options.stopSecret, 'response', nonce, code) });
+    }
     if (req.method === 'POST' && path === '/internal/stop') {
       if (!local || !options.stopSecret || !timingSafeEqual(Buffer.from(hash(req.headers.authorization ?? '')),
         Buffer.from(hash('Bearer ' + options.stopSecret)))) throw new Problem(404, '操作が見つかりません。');

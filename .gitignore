@@ -1,4 +1,5 @@
 node_modules/
+/RemoteLLM.exe
 *.sqlite*
 config.local.json
 config.wake.local.json

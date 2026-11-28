@@ -48,6 +48,7 @@ export class Store {
         expires INTEGER, credential TEXT UNIQUE, revoked INTEGER NOT NULL DEFAULT 0,
         push TEXT, push_error TEXT
       );
+      CREATE TABLE IF NOT EXISTS launcher_codes (code TEXT PRIMARY KEY, expires INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS audit (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, device TEXT NOT NULL,
@@ -107,13 +108,33 @@ export class Store {
     this.audit('local', 'device.issue', id, null, 'issued');
     return { id, code };
   }
+  issueLauncher() {
+    const code = token();
+    const now = Date.now();
+    this.transaction(() => {
+      this.run('DELETE FROM launcher_codes WHERE expires<=?', now);
+      this.run('INSERT INTO launcher_codes VALUES (?,?)', hash(code), now + 120_000);
+    });
+    return code;
+  }
   redeem(code, credential, local = false) {
     return this.transaction(() => {
-      const device = this.get('SELECT id,scopes FROM devices WHERE code=? AND expires>? AND revoked=0', hash(code), Date.now());
-      if (!device) throw new Problem(401, '登録コードが無効または期限切れです。');
+      const key = hash(code);
+      const now = Date.now();
+      const expires = now + 30 * 86400_000;
+      const device = this.get('SELECT id,scopes FROM devices WHERE code=? AND expires>? AND revoked=0', key, now);
+      if (!device) {
+        const used = local && this.run('DELETE FROM launcher_codes WHERE code=? AND expires>?', key, now).changes;
+        if (!used) throw new Problem(401, '登録コードが無効または期限切れです。');
+        const id = randomUUID();
+        const scopes = { manage: true, control: true, projects: '*' };
+        this.run('INSERT INTO devices(id,name,scopes,expires,credential) VALUES (?,?,?,?,?)', id, 'Windows PC', json(scopes), expires, hash(credential));
+        this.audit(id, 'device.redeem', null, null, 'launcher');
+        return scopes;
+      }
       const scopes = JSON.parse(device.scopes);
       if (scopes.manage && !local) throw new Problem(403, '管理端末は PC のローカル画面から登録してください。');
-      this.run('UPDATE devices SET credential=?,code=NULL,expires=? WHERE id=?', hash(credential), Date.now() + 30 * 86400_000, device.id);
+      this.run('UPDATE devices SET credential=?,code=NULL,expires=? WHERE id=?', hash(credential), expires, device.id);
       this.audit(device.id, 'device.redeem', null, null, 'accepted');
       return scopes;
     });

@@ -10,7 +10,8 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { test } from 'node:test';
 import { createApp } from '../src/server.mjs';
 import { registerProject, review, safeDirectory, treeRoot } from '../src/projects.mjs';
-import { Store } from '../src/store.mjs';
+import { Store, token } from '../src/store.mjs';
+import { launchSignature, matchingSignature } from '../src/launcher-auth.mjs';
 
 export async function port() {
   const server = reservePort();
@@ -96,6 +97,33 @@ async function fixture(t, role = 'dev', options = {}) {
   }
   return { ...app, directory, config, store, client, login };
 }
+
+test('Windowsランチャーはローカルでのみ短時間・一回限りの登録を発行する', async t => {
+  const stopSecret = token();
+  const app = await fixture(t, 'dev', { stopSecret });
+  const launch = app.client();
+  const nonce = token();
+  const signature = launchSignature(stopSecret, 'request', nonce);
+  const signed = { 'X-RemoteLLM-Launch': signature };
+  assert.equal((await launch('/internal/launch', { nonce })).code, 404);
+  assert.equal((await launch('/internal/launch', { nonce: token() }, signed)).code, 404);
+  assert.equal((await launch('/internal/launch', { nonce }, { ...signed, 'X-Forwarded-Proto': 'https' })).code, 404);
+
+  const issued = await launch('/internal/launch', { nonce }, signed);
+  assert.equal(issued.code, 200);
+  assert.ok(matchingSignature(issued.data.signature, launchSignature(stopSecret, 'response', nonce, issued.data.code)));
+  const { code } = issued.data;
+  const proxy = app.client();
+  assert.equal((await proxy('/api/pair', { code }, { 'X-Forwarded-Proto': 'https' })).code, 401);
+  const browsers = [app.client(), app.client()];
+  const outcomes = await Promise.all(browsers.map(browser => browser('/api/pair', { code })));
+  assert.deepEqual(outcomes.map(result => result.code).sort(), [200, 401]);
+  const registered = browsers[outcomes.findIndex(result => result.code === 200)];
+  assert.equal((await registered('/api/home')).data.manage, true);
+  const expired = (await launch('/internal/launch', { nonce }, signed)).data.code;
+  app.store.run('UPDATE launcher_codes SET expires=0');
+  assert.equal((await launch('/api/pair', { code: expired })).code, 401);
+});
 
 test('未認証・権限外・失効・オリジン・ジャンクションを拒否する', async t => {
   const app = await fixture(t);

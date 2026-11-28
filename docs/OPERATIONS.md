@@ -2,6 +2,12 @@
 
 ## Windows ノート PC
 
+セットアップ済みの PC では、リポジトリ直下の `RemoteLLM.exe` をダブルクリックします。既存の実行管理が動いていれば再利用し、既定のブラウザを開きます。PC の登録は起動時に行われます。ショートカットを作る場合は、実行ファイルをリポジトリ内に置いたまま、ショートカットだけをデスクトップなどに置きます。
+
+Git から取得した場合は `npm ci` と `npm run build:launcher` で実行ファイルをビルドします。ランチャーは Windows の .NET Framework と同じフォルダのアプリ一式を使用します。起動時のエラーの詳細はデータディレクトリの `launcher.log` で確認できます。
+
+### CLI で起動する場合
+
 1. Node.js 24.13.0 と Git for Windows を用意し、通常の Windows ユーザーでリポジトリを開く。Pi は同じノート PC の WSL Ubuntu で動かす。
 2. `npm ci`、`npm run build`、`npm test` を実行する。既存の `config.local.json` がなければ `config.windows.example.json` をコピーする。実行ファイル、CLI JavaScript、プロバイダー、モデル ID、ベース URL を実環境に合わせる。
 3. `node src/cli.mjs doctor` で対応 Pi の版を確認し、`npm start` で起動する。Windows の [ローカル画面](http://127.0.0.1:43120/) で登録コードを入力する。

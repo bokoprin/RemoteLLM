@@ -6,17 +6,20 @@ Windows ノート PC 上の Pi を、PC とスマートフォンのブラウザ�
 
 Node.js 24.13.0、Git、WSL Ubuntu にインストール済みの Pi 1.6.0 が必要です。設定例は検証に使った Pi と GPU モデルを参照します。
 
+セットアップ済みの PC では、リポジトリのルートにある `RemoteLLM.exe` をダブルクリックします。実行管理がバックグラウンドで起動し、既定のブラウザで操作画面が開きます。PC のローカルブラウザは起動時に登録されます。
+
+### Git から取得した場合の初回セットアップ
+
 ```powershell
 npm ci
 if (-not (Test-Path -LiteralPath config.local.json)) {
   Copy-Item -LiteralPath config.windows.example.json -Destination config.local.json
 }
 node src/cli.mjs doctor
-node src/cli.mjs device-issue "Windows PC" admin
-npm start
+npm run build:launcher
 ```
 
-ブラウザで [Windows のローカル画面](http://127.0.0.1:43120/) を開き、発行したコードを入力します。「プロジェクトを管理」で既存フォルダの絶対パスを登録し、セッションを作成します。登録コードの有効期間は10分、使用は1回です。Pi は現在の Windows ユーザーと WSL ユーザーの開発環境で稼働します。
+生成した `RemoteLLM.exe` を開きます。「プロジェクトを管理」で既存フォルダの絶対パスを登録し、セッションを作成します。Pi は現在の Windows ユーザーと WSL ユーザーの開発環境で稼働します。
 
 | 目的 | 参照先 |
 |---|---|

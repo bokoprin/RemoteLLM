@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#132637">
+  <meta name="theme-color" content="#0f0f11">
   <title>RemoteLLM</title>
   <link rel="icon" href="/icon-192.png">
   <link rel="apple-touch-icon" href="/icon-192.png">
@@ -40,54 +40,88 @@
   </section>
   <main id="workspace" class="workspace" hidden>
     <aside id="navigation" class="navigation">
-      <label class="field-label" for="project">プロジェクト</label>
-      <select id="project"></select>
-      <p class="path" id="project-path"></p>
-      <button id="manage-open" hidden>プロジェクトを管理</button>
-      <div class="sidebar-heading"><h2>セッション</h2><button id="create-open" class="primary">新規</button></div>
+      <div class="sidebar-section">
+        <div class="sidebar-label-row">
+          <label class="field-label" for="project">プロジェクト</label>
+          <button id="manage-open" class="ghost-btn" hidden>管理 / 追加</button>
+        </div>
+        <select id="project"></select>
+        <p class="path" id="project-path"></p>
+      </div>
+      <div class="sidebar-heading">
+        <h2>スレッド</h2>
+        <button id="create-open" class="primary compact-btn">新規</button>
+      </div>
       <label class="checkbox"><input id="show-archived" type="checkbox"> アーカイブを表示</label>
       <nav id="session-list" aria-label="セッション一覧"></nav>
     </aside>
     <section class="main-pane">
       <div id="welcome" class="welcome">
-        <h1>開発セッション</h1>
-        <p>プロジェクトからセッションを作成するか、既存の作業を開いてください。</p>
-      </div>
-      <div id="session-view" class="session-view" hidden>
-        <div class="session-head">
-          <div class="session-title"><h1 id="session-title"></h1><span id="session-state" class="badge" aria-live="polite"></span></div>
-          <p id="session-context" class="path"></p>
-          <div class="toolbar">
-            <button id="sessions-back">セッション一覧</button>
-            <button id="chat-tab" aria-pressed="true">会話</button>
-            <button id="review-tab" aria-pressed="false">変更レビュー</button>
-            <button id="metadata-open">セッション設定</button>
+        <div class="welcome-inner">
+          <div class="welcome-hero">
+            <span class="welcome-pill" id="welcome-project">プロジェクト未選択</span>
+            <h1>何を実装しますか？</h1>
+            <p id="welcome-subtitle">プロジェクトを選択してそのまま指示を送ると、新しいスレッドで作業を開始します。</p>
+            <button id="welcome-manage" class="primary" type="button" hidden>プロジェクトを追加・作成</button>
           </div>
-        </div>
-        <div id="chat-panel" class="chat-panel">
-          <div id="history" class="history" tabindex="0" aria-label="会話・実行履歴">
-            <button id="older" hidden>以前の履歴を読む</button>
-            <div id="entries"></div>
-          </div>
-          <div id="dialog-panel" class="dialog-panel" hidden></div>
-          <form id="compose" class="compose">
-            <label class="visually-hidden" for="instruction">Pi への指示</label>
-            <textarea id="instruction" rows="3" maxlength="32000" placeholder="Pi に作業を指示する"></textarea>
+          <form id="welcome-compose" class="compose-box" hidden>
+            <label class="visually-hidden" for="welcome-instruction">Pi への指示</label>
+            <textarea id="welcome-instruction" rows="3" maxlength="32000" placeholder="作業内容を指示する（Enter で送信 / Shift+Enter で改行）"></textarea>
             <div class="compose-actions">
-              <label><span class="visually-hidden">指示を適用するタイミング</span><select id="dispatch">
-                <option value="start">新しい実行</option>
-                <option value="steer">実行中の追加指示</option>
-                <option value="follow_up">実行後の次の指示</option>
-              </select></label>
-              <span class="compose-note" id="dispatch-note"></span>
-              <button type="button" id="stop" class="danger" hidden>停止</button>
-              <button id="send" class="primary">送信</button>
+              <span class="compose-note" id="welcome-note">新しいスレッドを作成してすぐに実行します</span>
+              <button id="welcome-send" class="primary">送信</button>
             </div>
           </form>
         </div>
+      </div>
+      <div id="session-view" class="session-view" hidden>
+        <div class="session-head">
+          <div class="session-head-row">
+            <div class="session-title">
+              <button id="sessions-back" class="ghost-btn">一覧</button>
+              <h1 id="session-title"></h1>
+              <span id="session-state" class="badge" aria-live="polite"></span>
+            </div>
+            <div class="toolbar">
+              <div class="segmented" role="group" aria-label="表示切替">
+                <button id="chat-tab" aria-pressed="true">会話</button>
+                <button id="review-tab" aria-pressed="false">変更レビュー</button>
+              </div>
+              <button id="metadata-open" class="ghost-btn">設定</button>
+            </div>
+          </div>
+          <p id="session-context" class="path"></p>
+        </div>
+        <div id="chat-panel" class="chat-panel">
+          <div id="history" class="history" tabindex="0" aria-label="会話・実行履歴">
+            <div class="history-inner">
+              <button id="older" hidden>以前の履歴を読む</button>
+              <div id="entries"></div>
+            </div>
+          </div>
+          <div id="dialog-panel" class="dialog-panel" hidden></div>
+          <div class="compose-wrap">
+            <form id="compose" class="compose-box">
+              <label class="visually-hidden" for="instruction">Pi への指示</label>
+              <textarea id="instruction" rows="2" maxlength="32000" placeholder="Pi に作業を指示する（Enter で送信 / Shift+Enter で改行）"></textarea>
+              <div class="compose-actions">
+                <label class="dispatch-wrap"><span class="visually-hidden">指示を適用するタイミング</span><select id="dispatch">
+                  <option value="start">新しい実行</option>
+                  <option value="steer">実行中の追加指示</option>
+                  <option value="follow_up">実行後の次の指示</option>
+                </select></label>
+                <span class="compose-note" id="dispatch-note"></span>
+                <button type="button" id="stop" class="danger" hidden>停止</button>
+                <button id="send" class="primary">送信</button>
+              </div>
+            </form>
+          </div>
+        </div>
         <div id="review-panel" class="review-panel" hidden>
-          <div class="review-head"><span id="review-status"></span><button id="review-refresh">差分を更新</button></div>
-          <div id="review-files"></div>
+          <div class="review-inner">
+            <div class="review-head"><span id="review-status"></span><button id="review-refresh">差分を更新</button></div>
+            <div id="review-files"></div>
+          </div>
         </div>
       </div>
     </section>
@@ -95,7 +129,7 @@
   <dialog id="create-modal">
     <form id="create-form">
       <h2>新規セッション</h2>
-      <label for="new-title">タイトル</label><input id="new-title" maxlength="120" required>
+      <label for="new-title">タイトル</label><input id="new-title" maxlength="120" required placeholder="例: ログイン画面の修正">
       <div class="modal-actions"><button type="button" data-close>キャンセル</button><button class="primary">作成</button></div>
     </form>
   </dialog>
@@ -110,10 +144,11 @@
   </dialog>
   <dialog id="manage-modal">
     <form id="manage-form">
-      <h2>プロジェクトを管理</h2>
+      <h2>プロジェクトを追加・管理</h2>
       <label for="folder-path">Windows のフォルダ</label>
-      <input id="folder-path" required maxlength="1024" spellcheck="false" placeholder="C:\開発\プロジェクト">
-      <label for="folder-name">表示名（任意）</label><input id="folder-name" maxlength="120">
+      <input id="folder-path" required maxlength="1024" spellcheck="false" placeholder="C:\shinsuke\app\my-project">
+      <label for="folder-name">表示名（任意）</label><input id="folder-name" maxlength="120" placeholder="空欄ならフォルダ名を使用">
+      <label class="checkbox"><input id="folder-create" type="checkbox" checked> フォルダが存在しない場合は新規作成する</label>
       <div class="modal-actions"><button type="button" data-close>閉じる</button><button class="primary">登録</button></div>
       <button id="project-remove" class="danger" type="button">選択中のプロジェクトを登録解除</button>
     </form>

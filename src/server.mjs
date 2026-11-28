@@ -5,7 +5,7 @@ import { hostname } from 'node:os';
 import { setTimeout as wait } from 'node:timers/promises';
 import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
 import { Runtime } from './runtime.mjs';
-import { registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
+import { ensureDirectory, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
 import { Power } from './power.mjs';
 import { launcherCodePattern, launchSignature, matchingSignature } from './launcher-auth.mjs';
@@ -184,7 +184,8 @@ export function createApp(config, store, options = {}) {
             return { target: data.project, delivery: 'accepted' };
           }));
         }
-        const folder = safeDirectory(cleanText(data.path, 1024));
+        const rawPath = cleanText(data.path, 1024);
+        const folder = data.create === true ? ensureDirectory(rawPath) : safeDirectory(rawPath);
         const root = (await treeRoot(folder)) ?? folder;
         device = store.authenticate(key);
         if (!device) throw new Problem(401, '端末の登録が失効しています。');

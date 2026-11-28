@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { lstatSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
-import { basename, isAbsolute, join, parse, sep } from 'node:path';
+import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { activeStates, Problem } from './store.mjs';
 
@@ -26,6 +26,37 @@ export function safeDirectory(path) {
   } catch {
     throw new Problem(400, 'フォルダが存在しないか、リンクまたはジャンクションを含んでいます。');
   }
+}
+
+export function ensureDirectory(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) ||
+      (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path)) ||
+      path.split(/[\\/]/).some(part => part === '..' || part === '.')) {
+    throw new Problem(400, '実在するローカル絶対パスを指定してください。');
+  }
+  const root = parse(path).root;
+  const parts = path.slice(root.length).split(/[\\/]/).filter(Boolean);
+  if (!parts.length) return safeDirectory(path);
+  let current = root;
+  const missing = [];
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i];
+    if (process.platform === 'win32' && /[:. ]$|[<>:"|?*]/.test(part)) {
+      throw new Problem(400, 'フォルダ名に使用できない文字が含まれています。');
+    }
+    current = join(current, part);
+    if (!existsSync(current)) {
+      missing.push(...parts.slice(i));
+      break;
+    }
+  }
+  if (!missing.length) return safeDirectory(path);
+  let base = safeDirectory(dirname(join(root, ...parts.slice(0, parts.length - missing.length + 1))));
+  for (const part of missing) {
+    base = join(base, part);
+    mkdirSync(base);
+  }
+  return safeDirectory(base);
 }
 
 export function contains(parent, child) {

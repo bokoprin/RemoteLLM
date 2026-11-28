@@ -139,6 +139,12 @@ test('未認証・権限外・失効・オリジン・ジャンクションを�
   const shortcut = join(app.directory, 'junction');
   symlinkSync(folder, shortcut, 'junction');
   assert.equal((await admin.request('/api/project/register', command({ path: shortcut }))).code, 400);
+  assert.equal((await admin.request('/api/project/register', command({ path: join(shortcut, 'child'), create: true }))).code, 400);
+  const createdFolder = join(app.directory, 'created-project', 'nested');
+  const createdProject = (await admin.request('/api/project/register', command({ path: createdFolder, create: true }))).data.target;
+  assert.ok(createdProject);
+  const createdSession = (await admin.request('/api/session', command({ title: '新規フォルダ試験', project: createdProject }))).data.target;
+  assert.ok(createdSession);
   const project = (await admin.request('/api/project/register', command({ path: folder }))).data.target;
   assert.ok(project);
   const session = (await admin.request('/api/session', command({ title: '試験', project }))).data.target;

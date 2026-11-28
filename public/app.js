@@ -111,6 +111,7 @@ function signedOut() {
   $('dev-link').hidden = true;
   $('entries').replaceChildren();
   $('instruction').value = '';
+  $('welcome-instruction').value = '';
   $('dialog-panel').replaceChildren();
   $('review-files').replaceChildren();
   $('session-list').replaceChildren();
@@ -153,7 +154,16 @@ async function refresh() {
         $('project').value = previous;
       }
       $('project').value = project ?? '';
-      $('project-path').textContent = home.projects.find(item => item.id === project)?.path ?? '登録済みフォルダがありません。';
+      const activeProject = home.projects.find(item => item.id === project);
+      $('project-path').textContent = activeProject?.path ?? '登録済みフォルダがありません。';
+      $('welcome-project').textContent = activeProject ? `${activeProject.name} · ${activeProject.path}` : 'プロジェクト未登録';
+      $('welcome-subtitle').textContent = activeProject
+        ? '下の入力欄からそのまま指示を送ると、新しいスレッドで作業を開始します。'
+        : home.manage
+          ? 'まず作業対象のプロジェクトフォルダを登録または新規作成してください。'
+          : 'PC のローカル画面からプロジェクトを登録してください。';
+      $('welcome-manage').hidden = Boolean(activeProject) || !home.manage;
+      $('welcome-compose').hidden = !activeProject || !home.control;
       renderSessions();
       const requested = new URL(location.href).searchParams.get('session');
       if (!selection && requested) {
@@ -218,6 +228,7 @@ async function selectSession(session) {
   if (session.archived) $('show-archived').checked = true;
   $('entries').replaceChildren();
   $('instruction').value = '';
+  $('welcome-instruction').value = '';
   $('older').hidden = true;
   latest = earliest = 0;
   stream = null;
@@ -273,6 +284,7 @@ function renderStatus(session) {
 }
 
 function controls() {
+  $('welcome-send').disabled = !connected || !home?.control || !project || mutationInProgress;
   if (!selection) return;
   const disabled = !connected || !home?.control || !selection;
   const option = $('dispatch').selectedOptions[0];
@@ -566,6 +578,7 @@ $('metadata-open').onclick = () => {
   $('metadata-modal').showModal();
 };
 $('manage-open').onclick = () => { $('project-remove').disabled = !project; $('manage-modal').showModal(); };
+$('welcome-manage').onclick = () => { $('project-remove').disabled = !project; $('manage-modal').showModal(); };
 $('settings-open').onclick = () => {
   $('check-request').hidden = !localStorage.getItem('last-request');
   $('settings-modal').showModal();
@@ -592,11 +605,18 @@ $('metadata-form').onsubmit = event => {
 $('manage-form').onsubmit = event => {
   event.preventDefault();
   void act(async () => {
-    const result = await mutate('/api/project/register', { path: $('folder-path').value, name: $('folder-name').value });
+    const result = await mutate('/api/project/register', {
+      path: $('folder-path').value,
+      name: $('folder-name').value,
+      create: $('folder-create').checked,
+    });
     $('manage-modal').close();
     $('manage-form').reset();
+    $('folder-create').checked = true;
+    closeSession();
     project = result.target;
     await refresh();
+    $('welcome-instruction').focus();
   });
 };
 $('project-remove').onclick = () => {
@@ -608,6 +628,31 @@ $('project-remove').onclick = () => {
     await refresh();
   });
 };
+function deriveTitle(text) {
+  const first = text.trim().split(/\r?\n/)[0].trim();
+  return first.length > 48 ? first.slice(0, 48) + '…' : first || '新しいスレッド';
+}
+
+$('welcome-compose').onsubmit = event => {
+  event.preventDefault();
+  const input = $('welcome-instruction');
+  const text = input.value;
+  if ($('welcome-send').disabled || !text.trim() || !project) return;
+  void act(async () => {
+    const created = await mutate('/api/session', { project, title: deriveTitle(text) });
+    await mutate('/api/session/' + created.target + '/instruction', { text, mode: 'start', run: null });
+    if (input.value === text) input.value = '';
+    await refresh();
+    const session = home?.sessions.find(item => item.id === created.target);
+    if (session) void selectSession(session);
+  });
+};
+$('welcome-instruction').onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $('welcome-compose').requestSubmit();
+  }
+};
 $('compose').onsubmit = event => {
   event.preventDefault();
   if ($('send').disabled || !$('instruction').value.trim()) return;
@@ -618,6 +663,12 @@ $('compose').onsubmit = event => {
     if (input.value === text) input.value = '';
     await refresh();
   });
+};
+$('instruction').onkeydown = event => {
+  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
+    event.preventDefault();
+    $('compose').requestSubmit();
+  }
 };
 $('dispatch').onchange = () => { $('dispatch-note').textContent = timing[$('dispatch').value]; };
 $('stop').onclick = () => { void act(async () => {

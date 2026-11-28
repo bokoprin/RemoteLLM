@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Text;
@@ -7,6 +8,12 @@ using System.Windows.Forms;
 
 internal static class RemoteLLM
 {
+    private static readonly string[] BrowserDirectories =
+    {
+        @"Microsoft\Edge\Application\msedge.exe",
+        @"Google\Chrome\Application\chrome.exe"
+    };
+
     [STAThread]
     private static int Main()
     {
@@ -18,14 +25,7 @@ internal static class RemoteLLM
 
             string node = FindNode();
             Uri url = StartManager(root, node);
-            try
-            {
-                using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
-            }
-            catch (System.ComponentModel.Win32Exception)
-            {
-                throw new InvalidOperationException("既定のブラウザを開けませんでした。Windows の既定のブラウザ設定を確認してください。");
-            }
+            OpenBrowser(url);
             return 0;
         }
         catch (Exception error)
@@ -40,17 +40,93 @@ internal static class RemoteLLM
         string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "nodejs", "node.exe");
         if (File.Exists(installed)) return installed;
 
+        string found = FindOnPath("node.exe");
+        if (found != null) return found;
+        throw new InvalidOperationException("Node.js 24.13.0 以降をインストールしてください。");
+    }
+
+    private static void OpenBrowser(Uri url)
+    {
+        string browser = FindBrowser();
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (browser == null || local.Length == 0)
+        {
+            OpenDefaultBrowser(url);
+            return;
+        }
+
+        string profile = Path.Combine(local, "RemoteLLM", "browser");
+        try
+        {
+            Directory.CreateDirectory(profile);
+            string arguments = string.Join(" ", new string[]
+            {
+                "--app=" + Quote(url.AbsoluteUri),
+                "--user-data-dir=" + Quote(profile),
+                "--no-first-run",
+                "--no-default-browser-check"
+            });
+            using (Process.Start(new ProcessStartInfo(browser, arguments) { UseShellExecute = false })) { }
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            OpenDefaultBrowser(url);
+        }
+    }
+
+    private static void OpenDefaultBrowser(Uri url)
+    {
+        try
+        {
+            using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
+        }
+        catch (System.ComponentModel.Win32Exception)
+        {
+            throw new InvalidOperationException("既定のブラウザを開けませんでした。Windows の既定のブラウザ設定を確認してください。");
+        }
+    }
+
+    private static string FindBrowser()
+    {
+        foreach (string root in InstalledRoots())
+        {
+            foreach (string relative in BrowserDirectories)
+            {
+                string candidate = Path.Combine(root, relative);
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+
+        string edge = FindOnPath("msedge.exe");
+        if (edge != null) return edge;
+        return FindOnPath("chrome.exe");
+    }
+
+    private static IEnumerable<string> InstalledRoots()
+    {
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
+        yield return Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+    }
+
+    private static string Quote(string value)
+    {
+        return "\"" + value.Replace("\"", "") + "\"";
+    }
+
+    private static string FindOnPath(string fileName)
+    {
         string path = Environment.GetEnvironmentVariable("PATH") ?? "";
         foreach (string entry in path.Split(Path.PathSeparator))
         {
             string directory = entry.Trim().Trim('"');
             if (directory.Length < 3 || !Path.IsPathRooted(directory)) continue;
             string candidate;
-            try { candidate = Path.Combine(directory, "node.exe"); }
+            try { candidate = Path.Combine(directory, fileName); }
             catch (ArgumentException) { continue; }
             if (File.Exists(candidate)) return candidate;
         }
-        throw new InvalidOperationException("Node.js 24.13.0 以降をインストールしてください。");
+        return null;
     }
 
     private static Uri StartManager(string root, string node)

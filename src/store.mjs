@@ -1,0 +1,156 @@
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+export const activeStates = new Set(['queued', 'running', 'waiting', 'stopping']);
+export const stamp = () => new Date().toISOString();
+export const hash = value => createHash('sha256').update(value).digest('hex');
+export const token = () => randomBytes(32).toString('base64url');
+export const json = value => JSON.stringify(value);
+export const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export class Problem extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+export class Store {
+  constructor(directory) {
+    mkdirSync(directory, { recursive: true, mode: 0o700 });
+    this.db = new DatabaseSync(join(directory, 'state.sqlite'));
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = FULL;
+      PRAGMA busy_timeout = 4000;
+      CREATE TABLE IF NOT EXISTS projects (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT UNIQUE NOT NULL,
+        root TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS sessions (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+        updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, run TEXT,
+        pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0
+      );
+      CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
+        time TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS events_session ON events(session,seq);
+      CREATE TABLE IF NOT EXISTS requests (
+        id TEXT PRIMARY KEY, device TEXT NOT NULL, action TEXT NOT NULL,
+        fingerprint TEXT NOT NULL, result TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS devices (
+        id TEXT PRIMARY KEY, name TEXT NOT NULL, scopes TEXT NOT NULL, code TEXT UNIQUE,
+        expires INTEGER, credential TEXT UNIQUE, revoked INTEGER NOT NULL DEFAULT 0,
+        push TEXT, push_error TEXT
+      );
+      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS audit (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, device TEXT NOT NULL,
+        action TEXT NOT NULL, target TEXT, request TEXT, outcome TEXT NOT NULL
+      );
+    `);
+  }
+  get(sql, ...args) { return this.db.prepare(sql).get(...args); }
+  all(sql, ...args) { return this.db.prepare(sql).all(...args); }
+  run(sql, ...args) { return this.db.prepare(sql).run(...args); }
+  transaction(work) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = work();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+  setting(key, fallback) {
+    const row = this.get('SELECT value FROM settings WHERE key=?', key);
+    return row ? JSON.parse(row.value) : fallback;
+  }
+  save(key, value) {
+    this.run('INSERT OR REPLACE INTO settings VALUES (?,?)', key, json(value));
+  }
+  event(session, kind, body) {
+    const time = stamp();
+    this.run('INSERT INTO events(session,time,kind,body) VALUES (?,?,?,?)', session, time, kind, json(body));
+    this.run('UPDATE sessions SET updated=? WHERE id=?', time, session);
+  }
+  state(session, state, reason = '', unresolved = 0) {
+    this.run('UPDATE sessions SET state=?,unresolved=? WHERE id=?', state, unresolved, session);
+    this.event(session, 'state', { state, reason });
+  }
+  events(session, before, after) {
+    const rows = before !== null || after === null
+      ? this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq<? ORDER BY seq DESC LIMIT 40', session, before || Number.MAX_SAFE_INTEGER).reverse()
+      : this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 40', session, after);
+    return {
+      events: rows.map(row => ({ ...row, body: JSON.parse(row.body) })),
+      older: Boolean(rows.length && this.get('SELECT 1 FROM events WHERE session=? AND seq<? LIMIT 1', session, rows[0].seq)),
+      more: Boolean(rows.length && this.get('SELECT 1 FROM events WHERE session=? AND seq>? LIMIT 1', session, rows.at(-1).seq)),
+    };
+  }
+  audit(device, action, target, request, outcome) {
+    this.run('INSERT INTO audit(time,device,action,target,request,outcome) VALUES (?,?,?,?,?,?)',
+      stamp(), device, action, target, request, outcome);
+  }
+  issue(name, scopes) {
+    const id = randomUUID();
+    const code = token();
+    this.run('INSERT INTO devices(id,name,scopes,code,expires) VALUES (?,?,?,?,?)',
+      id, name, json(scopes), hash(code), Date.now() + 10 * 60_000);
+    this.audit('local', 'device.issue', id, null, 'issued');
+    return { id, code };
+  }
+  redeem(code, credential, local = false) {
+    return this.transaction(() => {
+      const device = this.get('SELECT id,scopes FROM devices WHERE code=? AND expires>? AND revoked=0', hash(code), Date.now());
+      if (!device) throw new Problem(401, '登録コードが無効または期限切れです。');
+      const scopes = JSON.parse(device.scopes);
+      if (scopes.manage && !local) throw new Problem(403, '管理端末は PC のローカル画面から登録してください。');
+      this.run('UPDATE devices SET credential=?,code=NULL,expires=? WHERE id=?', hash(credential), Date.now() + 30 * 86400_000, device.id);
+      this.audit(device.id, 'device.redeem', null, null, 'accepted');
+      return scopes;
+    });
+  }
+  authenticate(credential) {
+    if (!credential || !/^[\w-]{43}$/.test(credential)) return null;
+    const row = this.get('SELECT id,name,scopes FROM devices WHERE credential=? AND revoked=0 AND expires>?', hash(credential), Date.now());
+    return row ? { ...row, scopes: JSON.parse(row.scopes) } : null;
+  }
+  visible(device, project) {
+    return device.scopes.projects === '*' || device.scopes.projects?.includes(project);
+  }
+  session(device, id) {
+    const row = this.get(`SELECT s.*,p.path,p.root,p.name AS project_name
+      FROM sessions s JOIN projects p ON s.project=p.id WHERE s.id=? AND p.removed=0`, id);
+    if (!row || !this.visible(device, row.project)) throw new Problem(404, 'セッションが見つかりません。');
+    return row;
+  }
+  request(device, id, action, payload, apply) {
+    if (!idPattern.test(id ?? '')) throw new Problem(400, '要求IDが無効です。');
+    const fingerprint = hash(json(payload));
+    return this.transaction(() => {
+      const previous = this.get('SELECT * FROM requests WHERE id=?', id);
+      if (previous) {
+        if (previous.device !== device.id || previous.action !== action || previous.fingerprint !== fingerprint) {
+          throw new Problem(409, '要求IDは別の操作に使用済みです。');
+        }
+        return { ...JSON.parse(previous.result), duplicate: true };
+      }
+      const result = apply();
+      this.run('INSERT INTO requests VALUES (?,?,?,?,?)', id, device.id, action, fingerprint, json(result));
+      this.audit(device.id, action, result.target ?? null, id, 'accepted');
+      return result;
+    });
+  }
+  result(id, value) {
+    const previous = this.get('SELECT result FROM requests WHERE id=?', id);
+    if (previous) this.run('UPDATE requests SET result=? WHERE id=?', json({ ...JSON.parse(previous.result), ...value }), id);
+  }
+}

@@ -1,0 +1,5 @@
+node_modules/
+*.sqlite*
+config.local.json
+test-output/
+__pycache__/

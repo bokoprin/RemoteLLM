@@ -1,0 +1,17 @@
+{
+  "role": "dev",
+  "port": 43120,
+  "maxConcurrent": 2,
+  "pi": {
+    "mode": "wsl",
+    "distribution": "Ubuntu",
+    "executable": "/home/shinsuke/.nvm/versions/node/v24.13.0/bin/node",
+    "args": [
+      "/home/shinsuke/.nvm/versions/node/v24.13.0/lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js"
+    ],
+    "version": "1.6.0",
+    "provider": "qwen-gpu",
+    "model": "qwen3.8-flash-next-ud-iq3_xxs",
+    "baseUrl": "http://127.0.0.1:18080/v1"
+  }
+}

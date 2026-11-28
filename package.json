@@ -1,0 +1,21 @@
+{
+  "name": "remote-llm",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=24.13.0"
+  },
+  "scripts": {
+    "start": "node src/cli.mjs serve",
+    "build": "node scripts/check.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "marked": "18.3.0",
+    "web-push": "3.6.7"
+  },
+  "devDependencies": {
+    "playwright-core": "1.65.1"
+  }
+}

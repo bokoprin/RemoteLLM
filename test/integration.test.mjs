@@ -1,0 +1,252 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createServer as reservePort } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as wait } from 'node:timers/promises';
+import { test } from 'node:test';
+import { createApp } from '../src/server.mjs';
+import { registerProject, review, safeDirectory, treeRoot } from '../src/projects.mjs';
+import { Store } from '../src/store.mjs';
+
+export async function port() {
+  const server = reservePort();
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const { port: value } = server.address();
+  await new Promise(resolve => server.close(resolve));
+  return value;
+}
+
+const pi = { version: '1.6.0', mode: 'native', provider: 'local', model: 'test-model', baseUrl: 'http://127.0.0.1:10001/v1' };
+const command = (data = {}) => ({ ...data, request: randomUUID() });
+
+async function eventually(what, check, limit = 5000) {
+  const deadline = Date.now() + limit;
+  while (Date.now() < deadline) {
+    const result = await check();
+    if (result) return result;
+    await wait(20);
+  }
+  assert.fail(what);
+}
+
+function fake() {
+  const agents = new Map();
+  async function launch(config, data, session, handlers) {
+    const agent = {
+      calls: [], answers: [], settled: false, hold: false,
+      sessionFile: join(data, session.id + '.jsonl'),
+      emit: handlers.record,
+      close: () => handlers.close({ code: 0, drained: true, supervised: true }),
+      settle(aborted = false) { this.emit({ type: 'agent_settled', aborted }); },
+      async call(type, args) {
+        this.calls.push({ type, args });
+        if (type === 'get_state') {
+          return { model: { provider: pi.provider, id: pi.model, baseUrl: pi.baseUrl },
+            sessionFile: this.sessionFile, sessionId: session.id };
+        }
+        if (type === 'abort') this.settle(true);
+        return { disposition: type === 'prompt' ? 'started' : 'queued' };
+      },
+      async write(answer) { this.answers.push(answer); },
+      end() { if (!this.hold) setImmediate(this.close); },
+    };
+    agents.set(session.id, agent);
+    return agent;
+  }
+  return { agents, launch };
+}
+
+async function fixture(t, role = 'dev', options = {}) {
+  const directory = mkdtempSync(join(tmpdir(), 'remotellm-test-'));
+  const localOrigin = 'http://127.0.0.1:' + await port();
+  const config = { role, localOrigin, publicOrigin: 'https://test.example.ts.net', maxConcurrent: 2, pi,
+    data: join(directory, 'state'), gpu: { model: pi.model, deadlineMs: 150 }, ...options.config };
+  const store = new Store(config.data);
+  const app = createApp(config, store, options);
+  await new Promise(resolve => app.server.listen(Number(new URL(localOrigin).port), '127.0.0.1', resolve));
+  t.after(async () => {
+    app.runtime?.shutdown();
+    await eventually('試験の実行終了', () => !app.runtime?.runs.size);
+    app.server.closeAllConnections();
+    await new Promise(resolve => app.server.close(resolve));
+    store.db.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  function client() {
+    let cookie = '';
+    return async (path, data, headers = {}) => {
+      const response = await fetch(localOrigin + path, {
+        method: data === undefined ? 'GET' : 'POST',
+        headers: { Origin: localOrigin, 'Content-Type': 'application/json', Cookie: cookie, ...headers },
+        body: data === undefined ? undefined : JSON.stringify(data),
+      });
+      if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
+      return { code: response.status, data: await response.json() };
+    };
+  }
+  async function login(name, scopes) {
+    const device = store.issue(name, scopes);
+    const request = client();
+    assert.equal((await request('/api/pair', { code: device.code })).code, 200);
+    return { request, ...device };
+  }
+  return { ...app, directory, config, store, client, login };
+}
+
+test('未認証・権限外・失効・オリジン・ジャンクションを拒否する', async t => {
+  const app = await fixture(t);
+  const folder = join(app.directory, '日本語 開発');
+  mkdirSync(folder);
+  const admin = await app.login('PC', { manage: true, control: true, projects: '*' });
+  const other = await app.login('スマホ', { projects: [], control: true });
+  const anonymous = app.client();
+  assert.equal((await anonymous('/api/home')).code, 401);
+  assert.equal((await admin.request('/api/project/register', command({ path: folder }), { Origin: 'https://outside.invalid' })).code, 403);
+  assert.equal((await admin.request('/api/project/register', command({ path: folder }), { 'X-Forwarded-Proto': 'https' })).code, 403);
+  assert.equal((await admin.request('/api/project/register', command({ path: folder + '/..' }))).code, 400);
+  const shortcut = join(app.directory, 'junction');
+  symlinkSync(folder, shortcut, 'junction');
+  assert.equal((await admin.request('/api/project/register', command({ path: shortcut }))).code, 400);
+  const project = (await admin.request('/api/project/register', command({ path: folder }))).data.target;
+  assert.ok(project);
+  const session = (await admin.request('/api/session', command({ title: '試験', project }))).data.target;
+  assert.deepEqual((await other.request('/api/home')).data.projects, []);
+  assert.equal((await other.request('/api/session/' + session + '/history')).code, 404);
+  const read = await app.login('閲覧端末', { projects: [project], control: false });
+  assert.equal((await read.request('/api/session/' + session + '/history')).code, 200);
+  assert.equal((await read.request('/api/session/' + session + '/instruction', command({ text: '変更', mode: 'start' }))).code, 403);
+  const poll = read.request('/api/session/' + session + '/history?after=0&wait');
+  await wait(50);
+  app.store.run('UPDATE devices SET revoked=1 WHERE id=?', read.id);
+  assert.equal((await poll).code, 401);
+  assert.equal((await read.request('/api/pair', { code: read.code })).code, 401);
+  writeFileSync(join(folder, 'keep.txt'), 'keep');
+  assert.equal((await admin.request('/api/project/remove', command({ project, confirm: true }))).code, 200);
+  assert.equal((await admin.request('/api/session/' + session + '/history')).code, 404);
+  assert.equal(readFileSync(join(folder, 'keep.txt'), 'utf8'), 'keep');
+});
+
+test('複数端末の受付・同時送信・直列化・承認・停止・復元', async t => {
+  const worker = fake();
+  const app = await fixture(t, 'dev', worker);
+  const base = mkdirSync(join(app.directory, 'base'));
+  const folders = ['base', 'other'].map(name => join(app.directory, name));
+  assert.equal(base, undefined);
+  mkdirSync(folders[1]);
+  const [project, other] = folders.map(folder => registerProject(app.store, safeDirectory(folder), safeDirectory(folder), folder));
+  const pc = (await app.login('PC', { projects: '*', control: true })).request;
+  const phone = (await app.login('スマホ', { projects: '*', control: true })).request;
+  const create = async (client, project, title) => (await client('/api/session', command({ project, title }))).data.target;
+  const sessions = await Promise.all([create(pc, project, '作業'), create(phone, project, '同じフォルダ'), create(phone, other, '別フォルダ')]);
+  const [first, second, third] = sessions.map(id => '/api/session/' + id);
+  const start = command({ text: '最初の指示', mode: 'start', run: null });
+  const startTime = performance.now();
+  const acceptance = await pc(first + '/instruction', start);
+  const latency = performance.now() - startTime;
+  assert.equal(acceptance.code, 202);
+  assert.ok(latency < 1000);
+  assert.equal((await pc(first + '/instruction', start)).data.duplicate, true);
+  assert.equal((await phone(first + '/instruction', start)).code, 409);
+  assert.equal((await phone(first + '/instruction', command({ text: '別要求', mode: 'start' }))).code, 409);
+  assert.equal((await phone(second + '/instruction', command({ text: '待機', mode: 'start' }))).code, 202);
+  assert.equal((await phone(third + '/instruction', command({ text: '並行', mode: 'start' }))).code, 202);
+  await eventually('最初と別フォルダが同時に実行される', () => worker.agents.has(sessions[0]) && worker.agents.has(sessions[2]));
+  assert.equal(worker.agents.has(sessions[1]), false);
+  assert.equal((await phone(second + '/history')).data.session.state, 'queued');
+  const agent = worker.agents.get(sessions[0]);
+  const thirdAgent = worker.agents.get(sessions[2]);
+  await eventually('追加受付可能', async () => (await pc(first + '/history')).data.session.canQueue);
+  const run = acceptance.data.run;
+  assert.equal((await pc(first + '/instruction', command({ text: '追加', mode: 'steer', run }))).code, 202);
+  assert.equal((await phone(first + '/instruction', command({ text: '完了後', mode: 'follow_up', run }))).code, 202);
+  const dialog = randomUUID();
+  agent.emit({ type: 'extension_ui_request', id: dialog, method: 'confirm', title: '実行しますか' });
+  assert.equal((await phone(first + '/history')).data.session.pending.id, dialog);
+  const votes = await Promise.all([
+    pc(first + '/answer', command({ dialog, confirmed: false })),
+    phone(first + '/answer', command({ dialog, confirmed: true })),
+  ]);
+  assert.deepEqual(votes.map(vote => vote.code).sort(), [202, 409]);
+  assert.equal(agent.answers.length, 1);
+  agent.hold = true;
+  assert.equal((await phone(first + '/stop', command({ run }))).code, 202);
+  assert.equal((await pc(first + '/history')).data.session.state, 'stopping');
+  assert.deepEqual(agent.calls.map(call => call.type), ['get_state', 'prompt', 'steer', 'follow_up', 'clear_queue', 'abort']);
+  agent.close();
+  thirdAgent.emit({ type: 'message_end', message: { role: 'assistant', content: [], stopReason: 'error', errorMessage: 'GPU service unavailable' } });
+  thirdAgent.settle();
+  await eventually('待機中のセッションが開始する', () => worker.agents.has(sessions[1]));
+  const secondAgent = worker.agents.get(sessions[1]);
+  await eventually('先行実行が停止済み', async () => (await pc(first + '/history')).data.session.state === 'stopped');
+  await eventually('モデル失敗が表示される', async () => (await pc(third + '/history')).data.session.state === 'failed');
+  secondAgent.settle();
+  const pcLog = (await pc(first + '/history?after=0')).data.events;
+  const phoneLog = (await phone(first + '/history?after=0')).data.events;
+  assert.deepEqual(pcLog, phoneLog);
+  assert.equal(new Set(pcLog.map(event => event.seq)).size, pcLog.length);
+});
+
+test('再起動は未確定の作業を再実行せず保存履歴を残す', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'remotellm-restart-'));
+  const config = { role: 'dev', localOrigin: 'http://127.0.0.1:43902', maxConcurrent: 2, data: directory, pi };
+  const project = randomUUID();
+  const session = randomUUID();
+  const store = new Store(config.data);
+  t.after(() => { store.db.close(); rmSync(directory, { recursive: true, force: true }); });
+  store.run('INSERT INTO projects(id,name,path,root) VALUES(?,?,?,?)', project, 'test', directory, directory);
+  store.run("INSERT INTO sessions(id,project,title,state,updated) VALUES(?,?,?,'running',?)", session, project, 'test', new Date().toISOString());
+  store.event(session, 'assistant', { text: '保存済み' });
+  const { runtime } = createApp(config, store, { launch: () => assert.fail('Pi を再起動してはいけない') });
+  assert.equal(runtime.runs.size, 0);
+  assert.deepEqual({ ...store.get('SELECT state,unresolved FROM sessions WHERE id=?', session) }, { state: 'interrupted', unresolved: 1 });
+  assert.equal(store.events(session, null, 0).events[0].body.text, '保存済み');
+});
+
+test('Git差分は既存変更・削除・未追跡を表示し、Git未使用も扱う', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'remotellm-diff-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  assert.equal((await review(directory)).kind, 'none');
+  const git = (...args) => execFileSync('git', args, { cwd: directory, windowsHide: true, stdio: 'ignore' });
+  git('init', '-q');
+  writeFileSync(join(directory, 'before.txt'), 'before\n');
+  writeFileSync(join(directory, 'deleted.txt'), 'delete\n');
+  git('add', '.');
+  git('-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '-qm', 'base');
+  writeFileSync(join(directory, 'before.txt'), 'after\n');
+  rmSync(join(directory, 'deleted.txt'));
+  writeFileSync(join(directory, '新規 ファイル.txt'), '日本語\n');
+  const data = await review(directory);
+  assert.equal(data.base, 'HEAD');
+  assert.match(data.diff, /\+after/);
+  assert.deepEqual(data.files.map(file => file.status).sort(), ['A?', 'D', 'M']);
+  assert.equal(data.files.find(file => file.status === 'A?').patch, '+日本語\n+');
+  assert.equal(await treeRoot(directory), safeDirectory(directory));
+});
+
+test('GPU中継は端末認証・明示確認・二重起動抑制・推論準備確認を独立処理する', async t => {
+  let checked = 0;
+  let packets = 0;
+  const app = await fixture(t, 'wake', {
+    config: { gpu: { model: pi.model, deadlineMs: 6000 } },
+    probe: async () => ++checked === 1 ? { phase: 'unreachable', detail: '不通' } : { phase: 'ready', detail: '推論成功' },
+    magicPacket: async () => { packets++; },
+  });
+  const anonymous = app.client();
+  const first = (await app.login('PC', { wake: true })).request;
+  const second = (await app.login('スマホ', { wake: true })).request;
+  assert.equal((await anonymous('/api/power/start', command({ confirm: true }))).code, 401);
+  assert.equal((await first('/api/power/start', command({ confirm: false }))).code, 400);
+  const power = command({ confirm: true });
+  const result = await first('/api/power/start', power);
+  assert.equal(result.code, 202);
+  assert.equal((await first('/api/power/start', power)).data.duplicate, true);
+  assert.equal((await second('/api/power/start', command({ confirm: true }))).data.delivery, 'coalesced');
+  assert.equal((await first('/api/home')).data.power.phase, 'wol_sent');
+  const ready = await eventually('推論可能を確認', async () => (await first('/api/home')).data.power.phase === 'ready', 8000);
+  assert.equal(ready, true);
+  assert.equal(packets, 1);
+  assert.equal((await first('/api/request/' + power.request)).data.delivery, 'ready');
+});

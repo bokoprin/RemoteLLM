@@ -1,0 +1,14 @@
+{
+  "role": "wake",
+  "port": 43121,
+  "gpu": {
+    "mac": "00:11:22:33:44:55",
+    "broadcast": "192.168.10.255",
+    "network": { "host": "gpu-name.example.ts.net", "port": 22 },
+    "healthUrl": "http://127.0.0.1:18080/health",
+    "apiBase": "http://127.0.0.1:18080/v1",
+    "model": "qwen3.8-flash-next-ud-iq3_xxs",
+    "keyFile": "/etc/remotellm/gpu-key",
+    "deadlineMs": 300000
+  }
+}

@@ -1,0 +1,382 @@
+import { randomUUID } from 'node:crypto';
+import { activeStates, Problem } from './store.mjs';
+import { canonical, contains, safeDirectory, treeRoot } from './projects.mjs';
+import { launchPi } from './pi.mjs';
+
+const dialogs = new Set(['select', 'confirm', 'input', 'editor']);
+const passiveEvents = new Set(['agent_start', 'turn_start', 'turn_end', 'message_start', 'agent_end']);
+const outputText = (content, limit = 48_000) => Array.isArray(content)
+  ? redact(content.filter(part => part.type === 'text').map(part => part.text).join('\n'), limit) : '';
+
+function redact(value, limit = 4000) {
+  if (typeof value !== 'string') return '';
+  const sanitized = value.replace(/-----BEGIN [^-\n]*PRIVATE KEY-----[\s\S]*?-----END [^-\n]*PRIVATE KEY-----/g, '[秘密鍵]')
+    .replace(/\b(Bearer\s+)[\w.\-+/=]{10,}/ig, '$1[非表示]')
+    .replace(/((?:api[_-]?key|access[_-]?token|password|authorization)\s*["']?\s*[:=]\s*["']?)[^\s"',;]{6,}/ig, '$1[非表示]');
+  return sanitized.length > limit ? sanitized.slice(0, limit) + '\n…表示上限' : sanitized;
+}
+
+const overlap = (a, b) => contains(a, b) || contains(b, a);
+const sameUrl = (a, b) => typeof a === 'string' && a.replace(/\/$/, '') === b.replace(/\/$/, '');
+
+export class Runtime {
+  constructor(store, config, notify = () => {}, launch = launchPi) {
+    this.store = store;
+    this.config = config;
+    this.notify = notify;
+    this.launch = launch;
+    this.runs = new Map();
+    this.waiting = [];
+    this.closing = false;
+    store.transaction(() => {
+      const unfinished = store.all("SELECT id,state,unresolved FROM sessions WHERE state IN ('queued','running','waiting','stopping')");
+      for (const session of unfinished) {
+        store.state(session.id, 'interrupted', '実行管理が再起動しました。自動再実行は行いません。',
+          Number(session.state !== 'queued' || session.unresolved));
+        store.event(session.id, 'dialog_clear', {});
+      }
+      for (const request of store.all('SELECT id,result FROM requests')) {
+        const result = JSON.parse(request.result);
+        if (['queued', 'sending'].includes(result.delivery)) store.result(request.id, { delivery: 'unknown' });
+      }
+    });
+  }
+
+  summary(session) {
+    const run = this.runs.get(session.id);
+    return {
+      id: session.id, project: session.project, title: session.title, state: session.state,
+      updated: session.updated, archived: Boolean(session.archived), path: session.path, piId: session.pi_id,
+      model: this.config.pi.model, provider: this.config.pi.provider, run: session.run,
+      unresolved: Boolean(session.unresolved), pending: run?.dialog ?? null, canQueue: Boolean(run?.accepting),
+    };
+  }
+
+  start(session, id, text) {
+    if (this.closing) throw new Problem(503, '実行管理が停止処理中です。');
+    if (activeStates.has(session.state) || session.unresolved || session.archived) {
+      throw new Problem(409, 'このセッションでは新しい実行を開始できません。');
+    }
+    const run = randomUUID();
+    this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
+    this.store.event(session.id, 'instruction', { text: redact(text, 32_000), mode: 'start', request: id });
+    this.store.state(session.id, 'queued', '実行枠または作業フォルダの空きを待っています。');
+    this.waiting.push({ session: { ...session, run }, id, text });
+    setImmediate(() => this.drain());
+    return { target: session.id, run, delivery: 'queued' };
+  }
+
+  drain() {
+    clearTimeout(this.retry);
+    if (this.closing) return;
+    const reserved = this.store.all('SELECT s.id,p.root FROM sessions s JOIN projects p ON s.project=p.id WHERE s.unresolved=1');
+    for (let i = 0; i < this.waiting.length && this.runs.size < this.config.maxConcurrent;) {
+      const entry = this.waiting[i];
+      if (reserved.some(item => overlap(item.root, entry.session.root))) {
+        i++;
+        continue;
+      }
+      this.waiting.splice(i, 1);
+      const run = { ...entry, dialog: null, accepting: false, stop: false, activeTools: new Set() };
+      this.store.state(run.session.id, 'running', 'Pi を起動しています。', 1);
+      this.runs.set(run.session.id, run);
+      reserved.push({ root: run.session.root });
+      void this.run(run);
+    }
+    if (this.waiting.length && this.runs.size < this.config.maxConcurrent) {
+      this.retry = setTimeout(() => this.drain(), 1000);
+      this.retry.unref();
+    }
+  }
+
+  async run(run) {
+    const session = run.session;
+    try {
+      const path = safeDirectory(session.path);
+      const root = (await treeRoot(path)) ?? path;
+      if (canonical(path) !== canonical(session.path) || canonical(root) !== canonical(session.root)) {
+        throw new Error('登録時の作業ツリーと一致しません。ローカルで登録を見直してください。');
+      }
+      if (run.stop || this.closing) {
+        this.finish(run, 'stopped', 'Pi を起動する前に停止しました。');
+        return;
+      }
+      run.pi = await this.launch(this.config.pi, this.config.data, session, {
+        record: message => this.record(run, message),
+        close: result => this.closed(run, result),
+      });
+      const state = await run.pi.call('get_state', {}, 25_000);
+      if (state.model?.provider !== this.config.pi.provider || state.model?.id !== this.config.pi.model ||
+          !sameUrl(state.model?.baseUrl, this.config.pi.baseUrl)) {
+        throw new Error('Pi のプロバイダー、モデルまたは接続先が設定値と一致しません。');
+      }
+      if (!state.sessionId || state.sessionFile !== run.pi.sessionFile || (session.pi_id && session.pi_id !== state.sessionId)) {
+        throw new Error('Pi の保存済みセッションが登録内容と一致しません。');
+      }
+      this.store.run('UPDATE sessions SET pi_id=? WHERE id=?', state.sessionId, session.id);
+      if (run.stop || this.closing) {
+        if (!run.terminal) run.terminal = ['stopped', '指示を送る前に停止しました。'];
+        run.pi.end();
+        return;
+      }
+      this.store.result(run.id, { delivery: 'sending' });
+      const response = await run.pi.call('prompt', { message: run.text }, 30_000);
+      this.delivery(run, run.id, response.disposition ?? 'accepted');
+      if (!run.stop && !run.terminal && response.disposition !== 'handled') run.accepting = true;
+      if (response.disposition === 'handled' && !run.terminal) {
+        run.terminal = [run.stop ? 'stopped' : 'complete', 'Pi の入力ハンドラーが指示を処理しました。'];
+        run.pi.end();
+      }
+    } catch (error) {
+      if (!this.runs.has(session.id)) return;
+      if (!run.terminal) {
+        const uncertain = Boolean(run.pi && !error.rejected &&
+          JSON.parse(this.store.get('SELECT result FROM requests WHERE id=?', run.id)?.result ?? '{}').delivery === 'sending');
+        run.terminal = [uncertain ? 'interrupted' : 'failed', redact(error.message), uncertain ? 1 : 0];
+        this.delivery(run, run.id, uncertain ? 'unknown' : 'failed');
+      }
+      if (run.pi) run.pi.end();
+      else this.finish(run, ...run.terminal);
+    }
+  }
+
+  delivery(run, id, delivery, detail) {
+    this.store.transaction(() => {
+      this.store.result(id, { delivery });
+      this.store.event(run.session.id, 'delivery', { request: id, delivery, detail });
+    });
+  }
+
+  queuedInstruction(session, request, runId, mode, text) {
+    const run = this.runs.get(session.id);
+    if (!run?.accepting || run.stop || runId !== session.run || !['running', 'waiting'].includes(session.state)) {
+      throw new Problem(409, '実行状態が変わりました。最新状態を確認してください。');
+    }
+    this.store.event(session.id, 'instruction', { text: redact(text, 32_000), mode, request });
+    // Dispatch before another browser request can change the run, after the database commit.
+    queueMicrotask(async () => {
+      try {
+        if (!run.accepting || run.stop) {
+          this.delivery(run, request, 'failed', '実行が終了したため送信されませんでした。');
+          return;
+        }
+        const data = await run.pi.call(mode, { message: text });
+        this.delivery(run, request, data.disposition ?? 'accepted');
+      } catch (error) {
+        this.delivery(run, request, error.rejected ? 'failed' : 'unknown', redact(error.message));
+      }
+    });
+    return { target: session.id, run: runId, delivery: 'sending' };
+  }
+
+  stop(session, request, runId) {
+    if (!activeStates.has(session.state) || session.state === 'stopping' || runId !== session.run) {
+      throw new Problem(409, '停止対象の実行状態が変わりました。');
+    }
+    if (session.state === 'queued') {
+      const entry = this.waiting.find(item => item.session.id === session.id);
+      this.waiting = this.waiting.filter(item => item !== entry);
+      if (entry) {
+        this.store.result(entry.id, { delivery: 'cancelled' });
+        this.store.event(session.id, 'delivery', { request: entry.id, delivery: 'cancelled' });
+      }
+      this.store.state(session.id, 'stopped', '待機中の指示を取り消しました。');
+      return { target: session.id, delivery: 'accepted' };
+    }
+    const run = this.runs.get(session.id);
+    if (!run) throw new Problem(409, '停止対象の実行がありません。');
+    run.stop = true;
+    run.accepting = false;
+    this.store.state(session.id, 'stopping', 'Pi の停止と作業プロセスの終了を待っています。', 1);
+    queueMicrotask(() => { void this.abort(run, request); });
+    return { target: session.id, delivery: 'sending' };
+  }
+
+  async abort(run, request) {
+    if (!run.pi) {
+      if (request) this.delivery(run, request, 'accepted');
+      return;
+    }
+    try {
+      await run.pi.call('clear_queue');
+      if (run.dialog) {
+        const { id } = run.dialog;
+        run.dialog = null;
+        this.store.event(run.session.id, 'dialog_clear', { id });
+        await run.pi.write({ type: 'extension_ui_response', id, cancelled: true });
+      }
+      await run.pi.call('abort');
+      if (request) this.delivery(run, request, 'accepted');
+      if (!run.terminal) run.terminal = ['stopped', 'Pi と作業プロセスが終了しました。'];
+      run.pi.end();
+    } catch (error) {
+      if (request) this.delivery(run, request, 'unknown', redact(error.message));
+      run.terminal ??= ['interrupted', '停止への応答を確認できませんでした。', 1];
+      run.pi.end();
+    }
+  }
+
+  answer(session, request, answer) {
+    const run = this.runs.get(session.id);
+    const dialog = run?.dialog;
+    if (!dialog || dialog.id !== answer.dialog || run.stop || session.state !== 'waiting') {
+      throw new Problem(409, 'この入力要求は終了または回答済みです。');
+    }
+    const response = { type: 'extension_ui_response', id: dialog.id };
+    if (answer.cancelled === true) response.cancelled = true;
+    else if (dialog.method === 'confirm' && typeof answer.confirmed === 'boolean') response.confirmed = answer.confirmed;
+    else if (dialog.method === 'select' && Number.isInteger(answer.value) && run.options?.[answer.value] !== undefined) response.value = run.options[answer.value];
+    else if (['input', 'editor'].includes(dialog.method) && typeof answer.value === 'string' && answer.value.length <= 16_000) response.value = answer.value;
+    else throw new Problem(400, '入力形式が無効です。');
+    run.dialog = null;
+    this.store.event(session.id, 'dialog_clear', { id: dialog.id });
+    this.store.state(session.id, 'running', '入力を Pi に送信しています。', 1);
+    queueMicrotask(async () => {
+      try {
+        await run.pi.write(response);
+        this.delivery(run, request, 'written', 'Pi RPC の入力経路に書き込みました。');
+      } catch {
+        this.delivery(run, request, 'unknown', 'Pi への入力到達を確認できません。');
+      }
+    });
+    return { target: session.id, delivery: 'sending' };
+  }
+
+  record(run, message) {
+    const id = run.session.id;
+    if (this.runs.get(id) !== run) return;
+    const { type } = message;
+    if (passiveEvents.has(type)) {
+      if (type === 'agent_start') run.error = null;
+      return;
+    }
+    if (type === 'message_update') {
+      const delta = message.assistantMessageEvent;
+      if (delta?.type === 'text_delta') {
+        run.stream = (run.stream ?? '') + redact(delta.delta, 16_000);
+        if (!run.flush) run.flush = setTimeout(() => this.flush(run), 75);
+      }
+      return;
+    }
+    if (type === 'message_end') {
+      this.flush(run);
+      const content = message.message;
+      if (content?.role === 'assistant') {
+        const text = outputText(content.content);
+        if (text) this.store.event(id, 'assistant', { text });
+        else this.store.event(id, 'stream_end', {});
+        if (content.stopReason === 'error') {
+          run.error = redact(content.errorMessage) || 'モデルによる処理が失敗しました。';
+          this.store.event(id, 'model_error', { text: run.error });
+        } else if (content.stopReason !== 'aborted') run.error = null;
+      } else if (content?.role === 'user' && outputText(content.content)) {
+        this.store.event(id, 'applied', { text: outputText(content.content, 32_000) });
+      }
+      return;
+    }
+    if (['tool_execution_start', 'tool_execution_update', 'tool_execution_end'].includes(type)) {
+      const call = redact(message.toolCallId, 140);
+      const tool = redact(message.toolName, 200);
+      if (type === 'tool_execution_start') {
+        run.activeTools.add(call);
+        this.store.event(id, 'tool', { call, tool, phase: 'start', args: redact(JSON.stringify(message.args), 10_000) });
+      } else if (type === 'tool_execution_end') {
+        run.activeTools.delete(call);
+        const result = message.result;
+        this.store.event(id, 'tool', { call, tool, phase: 'end', failed: Boolean(message.isError || result?.isError),
+          exitCode: Number.isInteger(result?.structuredContent?.exit_code) ? result.structuredContent.exit_code : null,
+          output: outputText(result?.content) || redact(result?.structuredContent?.output, 48_000) });
+      } else {
+        run.toolUpdate ??= new Map();
+        const last = run.toolUpdate.get(call) ?? 0;
+        if (Date.now() - last < 600) return;
+        run.toolUpdate.set(call, Date.now());
+        this.store.event(id, 'tool', { call, tool, phase: 'update', output: outputText(message.partialResult?.content, 3000) });
+      }
+      return;
+    }
+    if (type === 'extension_ui_request') {
+      if (dialogs.has(message.method) && !run.stop) {
+        if (run.dialog) {
+          void run.pi.write({ type: 'extension_ui_response', id: message.id, cancelled: true }).catch(() => {});
+          this.store.event(id, 'notice', { text: '並行する Pi の入力要求を取り消しました。' });
+          return;
+        }
+        run.options = Array.isArray(message.options) ? message.options.filter(value => typeof value === 'string').slice(0, 60) : [];
+        run.dialog = { id: message.id, method: message.method, title: redact(message.title), message: redact(message.message),
+          options: run.options.map(value => redact(value, 1000)),
+          placeholder: redact(message.placeholder, 500), prefill: redact(message.prefill, 12_000) };
+        this.store.event(id, 'dialog', run.dialog);
+        this.store.state(id, 'waiting', 'Pi が入力を待っています。', 1);
+        void this.notify(run.session, 'waiting');
+      } else if (dialogs.has(message.method)) {
+        void run.pi.write({ type: 'extension_ui_response', id: message.id, cancelled: true }).catch(() => {});
+      } else {
+        this.store.event(id, 'notice', { text: redact(message.message ?? message.statusText ?? `Pi 拡張 UI: ${message.method}`) });
+      }
+      return;
+    }
+    if (type === 'agent_settled') {
+      run.accepting = false;
+      this.flush(run);
+      run.terminal ??= run.stop || message.aborted
+        ? ['stopped', 'Pi が中断を報告しました。']
+        : run.error ? ['failed', run.error] : ['complete', 'Pi が実行の完了を報告しました。'];
+      if (!run.stop) run.pi.end();
+      return;
+    }
+    if (type === 'remote_supervisor') {
+      if (message.state === 'pi_exited') this.store.event(id, 'notice', { text: 'Pi が終了し、WSL 内の子プロセスを確認しています。' });
+      return;
+    }
+    this.store.event(id, 'notice', {
+      text: type === 'remote_diagnostic' ? `Pi の診断を検出しました（${message.source}）。` : `Pi イベント: ${redact(type, 120)}`,
+    });
+  }
+
+  flush(run) {
+    clearTimeout(run.flush);
+    run.flush = null;
+    if (run.stream) this.store.event(run.session.id, 'stream', { text: redact(run.stream, 24_000) });
+    run.stream = '';
+  }
+
+  closed(run, result) {
+    if (this.runs.get(run.session.id) !== run) return;
+    const state = run.terminal ?? ['interrupted', 'Pi が完了イベントを返さずに終了しました。'];
+    if ((result.supervised && !result.drained) || run.activeTools.size || (!result.supervised && state[0] === 'stopped')) {
+      this.finish(run, 'interrupted', '残存プロセスの終了を確認できません。作業フォルダはロックされたままです。', 1);
+    } else if (result.code && ['complete', 'stopped'].includes(state[0])) {
+      this.finish(run, 'failed', `Pi の終了コード ${result.code}。`);
+    } else this.finish(run, state[0], state[1]);
+  }
+
+  finish(run, state, reason, unresolved = 0) {
+    if (this.runs.get(run.session.id) !== run) return;
+    this.runs.delete(run.session.id);
+    this.flush(run);
+    this.store.transaction(() => {
+      this.store.event(run.session.id, 'dialog_clear', {});
+      this.store.state(run.session.id, state, reason, unresolved);
+      const request = JSON.parse(this.store.get('SELECT result FROM requests WHERE id=?', run.id)?.result ?? '{}');
+      if (['queued', 'sending'].includes(request.delivery)) {
+        const delivery = state === 'stopped' && !run.pi ? 'cancelled' : 'unknown';
+        this.store.result(run.id, { delivery });
+        this.store.event(run.session.id, 'delivery', { request: run.id, delivery });
+      }
+    });
+    if (['complete', 'failed', 'interrupted'].includes(state)) void this.notify(run.session, state);
+    this.drain();
+  }
+
+  shutdown() {
+    this.closing = true;
+    clearTimeout(this.retry);
+    for (const run of this.runs.values()) {
+      run.stop = true;
+      run.accepting = false;
+      this.store.state(run.session.id, 'stopping', '実行管理を停止しています。', 1);
+      void this.abort(run);
+    }
+  }
+}

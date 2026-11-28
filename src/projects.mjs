@@ -1,0 +1,156 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { lstatSync, realpathSync } from 'node:fs';
+import { open } from 'node:fs/promises';
+import { basename, isAbsolute, join, parse, sep } from 'node:path';
+import { promisify } from 'node:util';
+import { activeStates, Problem } from './store.mjs';
+
+const exec = promisify(execFile);
+export const canonical = path => process.platform === 'win32' ? path.toLowerCase() : path;
+export function safeDirectory(path) {
+  if (typeof path !== 'string' || !isAbsolute(path) ||
+      (process.platform === 'win32' && !/^[a-z]:[\\/]/i.test(path)) ||
+      path.split(/[\\/]/).some(part => part === '..' || part === '.')) {
+    throw new Problem(400, '実在するローカル絶対パスを指定してください。');
+  }
+  try {
+    let current = parse(path).root;
+    for (const part of path.slice(current.length).split(/[\\/]/).filter(Boolean)) {
+      if (process.platform === 'win32' && /[:. ]$|:/.test(part)) throw new Error();
+      current = join(current, part);
+      const info = lstatSync(current);
+      if (info.isSymbolicLink() || !info.isDirectory()) throw new Error();
+    }
+    return realpathSync.native(current);
+  } catch {
+    throw new Problem(400, 'フォルダが存在しないか、リンクまたはジャンクションを含んでいます。');
+  }
+}
+
+export function contains(parent, child) {
+  const prefix = canonical(parent);
+  const path = canonical(child);
+  return prefix === path || path.startsWith(prefix.endsWith(sep) ? prefix : prefix + sep);
+}
+
+async function git(cwd, args, maxBuffer = 1024 * 1024, overrides = []) {
+  const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
+  for (const key of Object.keys(env)) if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|EXTERNAL_DIFF|CONFIG.*)$/i.test(key)) delete env[key];
+  env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
+  env.GIT_CONFIG_NOSYSTEM = '1';
+  const { stdout } = await exec('git', ['--no-pager', '-c', 'core.quotePath=false', '-c', 'core.fsmonitor=false',
+    '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd, env, maxBuffer, timeout: 12_000, windowsHide: true });
+  return stdout;
+}
+
+export async function treeRoot(cwd) {
+  try {
+    const root = safeDirectory((await git(cwd, ['rev-parse', '--show-toplevel'])).trimEnd());
+    if (!contains(root, cwd)) throw new Problem(409, 'Git の作業ツリーを確認できません。');
+    return root;
+  } catch (error) {
+    if (/not a git repository/i.test(error.stderr ?? '')) return null;
+    throw new Problem(409, 'Git の作業ツリーを確認できません。');
+  }
+}
+
+export function registerProject(store, path, root, rawName) {
+  const name = (rawName || basename(path)).trim();
+  if (!name || name.length > 120) throw new Problem(400, 'プロジェクト名の長さが無効です。');
+  const previous = store.all('SELECT * FROM projects').find(project => canonical(project.path) === canonical(path));
+  if (previous && !previous.removed) throw new Problem(409, '同じフォルダは登録済みです。');
+  if (previous) {
+    if (canonical(previous.root) !== canonical(root)) throw new Problem(409, '以前登録した作業ツリーと一致しません。');
+    store.run('UPDATE projects SET removed=0,name=? WHERE id=?', name, previous.id);
+    return previous.id;
+  }
+  const id = randomUUID();
+  store.run('INSERT INTO projects(id,name,path,root) VALUES (?,?,?,?)', id, name, path, root);
+  return id;
+}
+
+export function removeProject(store, id) {
+  const project = store.get('SELECT id FROM projects WHERE id=? AND removed=0', id);
+  if (!project) throw new Problem(404, 'プロジェクトが見つかりません。');
+  if (store.all('SELECT state,unresolved FROM sessions WHERE project=?', id).some(session => activeStates.has(session.state) || session.unresolved)) {
+    throw new Problem(409, 'プロジェクト内に実行中または確認が必要なセッションがあります。');
+  }
+  store.run('UPDATE projects SET removed=1 WHERE id=?', id);
+}
+
+async function untrackedFile(root, path) {
+  const pieces = path.split('/');
+  if (pieces.some(part => !part || part === '..' || part === '.' || /[\\:]/.test(part))) return null;
+  let current = root;
+  let info;
+  for (const part of pieces) {
+    current = join(current, part);
+    info = lstatSync(current);
+    if (info.isSymbolicLink()) return null;
+  }
+  if (!info?.isFile() || info.size > 48 * 1024 || !contains(root, realpathSync.native(current))) return null;
+  const file = await open(current, 'r');
+  try {
+    const buffer = Buffer.alloc(48 * 1024 + 1);
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    const data = buffer.subarray(0, bytesRead);
+    if (bytesRead >= buffer.length || data.includes(0)) return null;
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(data);
+    return text.split(/\r?\n/).map(line => '+' + line).join('\n');
+  } finally {
+    await file.close();
+  }
+}
+
+export async function review(cwd) {
+  cwd = safeDirectory(cwd);
+  const root = await treeRoot(cwd);
+  if (!root) return { kind: 'none', message: 'Git 未使用です。編集・実行結果は会話とツールログで確認できます。' };
+  let base = 'HEAD';
+  try { await git(root, ['rev-parse', '--verify', 'HEAD']); } catch (error) {
+    if (error.code !== 128) throw new Problem(409, 'Git の比較基準を確認できません。');
+    base = 'index';
+  }
+  let filters = '';
+  try {
+    filters = await git(cwd, ['config', '--null', '--name-only', '--get-regexp', '^filter\\..*\\.(process|clean|smudge|required)$']);
+  } catch (error) {
+    if (error.code !== 1) throw new Problem(409, 'Git のコンテンツフィルターを確認できません。');
+  }
+  const overrides = [...new Set(filters.split('\0').filter(Boolean))]
+    .flatMap(key => ['-c', key + (key.endsWith('.required') ? '=false' : '=')]);
+  const diff = ['diff', '--relative', '--no-ext-diff', '--no-textconv', '--no-renames', '--ignore-submodules=all'];
+  const scope = ['--', '.'];
+  const against = base === 'HEAD' ? ['HEAD'] : [];
+  const result = await Promise.all([
+    git(cwd, [...diff, '--name-status', '-z', ...against, ...scope], undefined, overrides),
+    git(cwd, ['ls-files', '--others', '--exclude-standard', '-z', ...scope]),
+    git(cwd, [...diff, ...against, ...scope], 512 * 1024, overrides).catch(error => {
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return null;
+      throw error;
+    }),
+    base === 'index' ? git(cwd, [...diff, '--cached', '--name-status', '-z', ...scope], undefined, overrides) : '',
+    base === 'index' ? git(cwd, [...diff, '--cached', ...scope], 512 * 1024, overrides).catch(error => {
+      if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') return null;
+      throw error;
+    }) : '',
+  ]).catch(() => { throw new Problem(409, 'Git 差分を読み取れませんでした。'); });
+  const records = input => {
+    const entries = input.split('\0').filter(Boolean);
+    return Array.from({ length: entries.length / 2 }, (_, i) => ({ status: entries[i * 2], path: entries[i * 2 + 1] }));
+  };
+  const files = new Map([...records(result[3]), ...records(result[0])].map(file => [file.path, file]));
+  const paths = result[1].split('\0').filter(Boolean);
+  let previewCount = 0;
+  for (const path of paths) {
+    if (files.size >= 250 && !files.has(path)) break;
+    const patch = previewCount++ < 6 ? await untrackedFile(cwd, path).catch(() => null) : null;
+    files.set(path, { status: 'A?', path, patch });
+  }
+  return {
+    kind: 'git', base, root, files: [...files.values()].slice(0, 250),
+    truncated: new Set([...records(result[3]).map(file => file.path), ...records(result[0]).map(file => file.path), ...paths]).size > 250,
+    diff: result[2], staged: base === 'index' ? result[4] : undefined,
+  };
+}

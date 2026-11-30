@@ -8,6 +8,7 @@ import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
 const supervisor = fileURLToPath(new URL('../scripts/pi-supervisor.py', import.meta.url));
+const observer = fileURLToPath(new URL('../scripts/pi-observer.ts', import.meta.url));
 
 function wslPrefix(config) {
   return config.distribution ? ['--distribution', config.distribution] : [];
@@ -150,12 +151,14 @@ export async function launchPi(config, data, session, handlers) {
   const sessionFile = wsl ? `${base}/${session.id}.jsonl` : join(base, `${session.id}.jsonl`);
   const provider = session.provider || config.provider;
   const model = session.model || config.model;
+  const observerExtension = wsl ? await wslPath(config, observer) : observer;
   const args = [
     ...(config.args ?? []), '--mode', 'rpc', '--session', sessionFile,
     '--provider', provider, '--model', model,
     ...(isChat ? ['--no-builtin-tools'] : []),
     ...(!session.web_search ? ['--no-mcp'] : []),
     ...(session.system_prompt ? ['--append-system-prompt', session.system_prompt] : []),
+    '--extension', observerExtension,
     ...(config.extension ? ['--extension', config.extension] : []),
   ];
   const child = wsl

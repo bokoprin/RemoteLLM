@@ -154,6 +154,16 @@ try {
   assert.ok(result.files?.some(file => file.path === 'existing.txt' && file.status === 'M'));
   assert.equal(readFileSync(join(root, 'existing.txt'), 'utf8'), 'existing edit\n');
   assert.ok(readFileSync(join(root, 'demo.mjs'), 'utf8').includes('node:assert'));
+  const observations = readFileSync(join(config.data, 'pi', 'observer', session + '.ndjson'), 'utf8')
+    .trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(observations[0].type, 'run_start');
+  assert.equal(observations.at(-1).type, 'run_end');
+  assert.ok(observations.some(event => event.type === 'tool_start' && event.tool === 'write' &&
+    event.target?.path.split(/[\\/]/).at(-1) === 'demo.mjs'));
+  const observedBash = observations.find(event => event.type === 'tool_end' && event.tool === 'bash' && event.exitCode === 0);
+  assert.ok(observedBash?.elapsedMs >= 0);
+  assert.ok(observations.some(event => event.type === 'tool_start' && event.callId === observedBash.callId));
+  summary.observedTools = observations.filter(event => event.type === 'tool_end').length;
   if (browserMode) {
     await Promise.all([pc, mobile].map(page => page.waitForFunction(() => document.querySelector('#session-state').textContent === '完了')));
     assert.equal(await mobile.evaluate(() => document.documentElement.scrollWidth > window.innerWidth), false);

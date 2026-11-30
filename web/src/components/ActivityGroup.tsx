@@ -80,7 +80,7 @@ export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loa
     else if (group.steps.some(step => step.kind === 'log' && step.text === 'Pi に指示が適用されました。')) label = 'Pi が処理中';
     else label = 'Pi を準備中';
   } else {
-    if (group.state && ['stopped', 'failed', 'interrupted'].includes(group.state)) label += ` · ${SESSION_STATES[group.state]}`;
+    if (group.state && SESSION_STATES[group.state]) label = `${SESSION_STATES[group.state]} · 作業ログ`;
     if (tools.length) label += ` · ツール ${tools.length}件`;
   }
 
@@ -92,6 +92,7 @@ export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loa
           setOpen(!open);
         }} aria-expanded={open}>
         {group.active && <Loader2 size={13} className="ag-spin" aria-hidden="true" />}
+        {!group.active && group.state === 'complete' && <CheckCircle2 size={13} aria-hidden="true" />}
         <span className="ag-activity-label">{label}</span>
         {elapsed && <span className="ag-activity-elapsed">{elapsed}</span>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}

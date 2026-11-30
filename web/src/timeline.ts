@@ -64,6 +64,7 @@ function newRun(event: SessionEvent, hasStart: boolean) {
       endedAt: event.time, state: null as SessionState | null, active: false, steps: [] as Detail[],
     },
     tools: new Map<string, ToolStep>(),
+    exitedAt: null as string | null,
     response: null as { seq: number; time: string; text: string } | null,
     stream: '',
     streamTime: '',
@@ -85,8 +86,9 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
     group.active = activeState !== null && BUSY_STATES.has(activeState) && (!group.state || BUSY_STATES.has(group.state));
     if (group.active) group.state = activeState;
     group.steps.sort((a, b) => a.seq - b.seq);
-    if (group.steps.length || group.active) items.push(group);
+    if (group.active) items.push(group);
     if (response) items.push({ kind: 'assistant', key: `a-${response.seq}`, text: response.text, time: response.time });
+    if (!group.active && group.steps.length) items.push(group);
     if (stream && group.active) {
       items.push({ kind: 'assistant', key: `${group.key}-stream`, text: stream, time: streamTime, streaming: true });
     }
@@ -111,7 +113,10 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
 
     run ??= newRun(event, startsWork(event));
     const { group, tools } = run;
-    if (!group.state || BUSY_STATES.has(group.state)) group.endedAt = event.time;
+    if (event.kind === 'notice' && b.text === 'Pi が終了し、WSL 内の子プロセスを確認しています。') {
+      run.exitedAt ??= event.time;
+    }
+    if (!group.state || BUSY_STATES.has(group.state)) group.endedAt = run.exitedAt ?? event.time;
     if (nextState) {
       group.state = nextState;
       if (!BUSY_STATES.has(nextState)) group.key = `run-end-${event.seq}`;

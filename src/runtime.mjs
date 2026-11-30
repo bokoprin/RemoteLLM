@@ -54,7 +54,8 @@ export class Runtime {
       id: session.id, project: session.project, title: session.title, state: session.state,
       updated: session.updated, archived: Boolean(session.archived), path: session.path, piId: session.pi_id,
       model: session.model || this.config.pi.model, provider: session.provider || this.config.pi.provider, run: session.run,
-      unresolved: Boolean(session.unresolved), pending: run?.dialog ?? null, canQueue: Boolean(run?.accepting),
+      unresolved: Boolean(session.unresolved), cleanupPending: Boolean(run?.workFinished),
+      pending: run?.dialog ?? null, canQueue: Boolean(run?.accepting),
       stats,
       kind: session.kind || 'coding',
       pinned: Boolean(session.pinned),
@@ -304,6 +305,7 @@ export class Runtime {
     const id = run.session.id;
     if (this.runs.get(id) !== run) return;
     const { type } = message;
+    if (run.workFinished) return;
     if (passiveEvents.has(type)) {
       if (type === 'agent_start') run.error = null;
       return;
@@ -398,7 +400,9 @@ export class Runtime {
       return;
     }
     if (type === 'remote_supervisor') {
-      if (message.state === 'pi_exited') this.store.event(id, 'notice', { text: 'Pi が終了し、WSL 内の子プロセスを確認しています。' });
+      if (message.state === 'pi_exited' && Number.isInteger(message.code)) {
+        this.finishWork(run, ...this.workResult(run, message.code), 1);
+      }
       return;
     }
     this.store.event(id, 'notice', {
@@ -434,27 +438,38 @@ export class Runtime {
     run.stream = '';
   }
 
-  closed(run, result) {
-    if (this.runs.get(run.session.id) !== run) return;
+  workResult(run, code) {
     const state = run.terminal ?? ['interrupted', 'Pi が完了イベントを返さずに終了しました。'];
-    if ((result.supervised && !result.drained) || (!result.supervised && (state[0] === 'stopped' || run.activeTools.size))) {
-      this.finish(run, 'interrupted', '残存プロセスの終了を確認できません。作業フォルダはロックされたままです。', 1);
-    } else if (run.activeTools.size && state[0] === 'complete') {
-      this.finish(run, 'interrupted', 'Pi は終了しましたが、ツールの終了結果を取得できませんでした。');
-    } else if (result.code && ['complete', 'stopped'].includes(state[0])) {
-      this.finish(run, 'failed', `Pi の終了コード ${result.code}。`);
-    } else this.finish(run, state[0], state[1]);
+    if (run.activeTools.size && state[0] === 'complete') {
+      return ['interrupted', 'Pi は終了しましたが、ツールの終了結果を取得できませんでした。'];
+    }
+    if (code && ['complete', 'stopped'].includes(state[0])) return ['failed', `Pi の終了コード ${code}。`];
+    return [state[0], state[1]];
   }
 
-  finish(run, state, reason, unresolved = 0) {
+  closed(run, result) {
     if (this.runs.get(run.session.id) !== run) return;
-    this.runs.delete(run.session.id);
+    const blocked = '残存プロセスの終了を確認できません。作業フォルダはロックされたままです。';
+    if (run.workFinished) {
+      this.finish(run, run.workFinished, result.drained ? 'WSL 内の子プロセスの終了を確認しました。' : blocked,
+        Number(!result.drained));
+      return;
+    }
+    const [state, reason] = this.workResult(run, result.code);
+    if ((result.supervised && !result.drained) || (!result.supervised && (run.terminal?.[0] === 'stopped' || run.activeTools.size))) {
+      this.finish(run, 'interrupted', blocked, 1);
+    } else this.finish(run, state, reason);
+  }
+
+  finishWork(run, state, reason, unresolved) {
+    run.workFinished = state;
+    run.accepting = false;
+    run.dialog = null;
     clearTimeout(run.dialogClock);
     this.flush(run);
     this.store.transaction(() => {
       for (const [call, tool] of run.activeTools) this.store.event(run.session.id, 'tool', { call, tool, phase: 'unknown' });
       this.store.event(run.session.id, 'dialog_clear', {});
-      if (run.pi?.sessionExists?.() === false) this.store.run('UPDATE sessions SET pi_id=NULL WHERE id=?', run.session.id);
       this.store.state(run.session.id, state, reason, unresolved);
       const request = JSON.parse(this.store.get('SELECT result FROM requests WHERE id=?', run.id)?.result ?? '{}');
       if (['queued', 'sending'].includes(request.delivery)) {
@@ -464,7 +479,20 @@ export class Runtime {
       }
     });
     if (['complete', 'failed', 'interrupted'].includes(state)) void this.notify(run.session, state);
-    if (state === 'complete' && run.mode !== 'compact' && run.session.auto_title === 1 && run.lastAssistantText && this.summarize) {
+  }
+
+  finish(run, state, reason, unresolved = 0) {
+    if (this.runs.get(run.session.id) !== run) return;
+    this.runs.delete(run.session.id);
+    this.store.transaction(() => {
+      if (run.pi?.sessionExists?.() === false) this.store.run('UPDATE sessions SET pi_id=NULL WHERE id=?', run.session.id);
+      if (run.workFinished) {
+        this.store.run('UPDATE sessions SET unresolved=? WHERE id=?', unresolved, run.session.id);
+        this.store.event(run.session.id, 'notice', { text: reason });
+      }
+    });
+    if (!run.workFinished) this.finishWork(run, state, reason, unresolved);
+    if (state === 'complete' && !unresolved && run.mode !== 'compact' && run.session.auto_title === 1 && run.lastAssistantText && this.summarize) {
       const sid = run.session.id;
       const userText = run.text;
       const assistantText = run.lastAssistantText;
@@ -490,6 +518,7 @@ export class Runtime {
     this.closing = true;
     clearTimeout(this.retry);
     for (const run of this.runs.values()) {
+      if (run.workFinished) continue;
       run.stop = true;
       run.accepting = false;
       this.store.state(run.session.id, 'stopping', '実行管理を停止しています。', 1);

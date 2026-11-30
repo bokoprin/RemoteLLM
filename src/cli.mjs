@@ -158,8 +158,8 @@ async function main() {
       throw new Error('WSL の実行リースが残っているか、確認できません。');
     }
     store.transaction(() => {
-      const updated = store.run("UPDATE sessions SET unresolved=0 WHERE id=? AND state='interrupted' AND unresolved=1", args[0]);
-      if (!updated.changes) throw new Error('確認が必要な中断セッションが見つかりません。');
+      const updated = store.run("UPDATE sessions SET unresolved=0 WHERE id=? AND state IN ('complete','failed','stopped','interrupted') AND unresolved=1", args[0]);
+      if (!updated.changes) throw new Error('残存処理の確認が必要なセッションが見つかりません。');
       store.event(args[0], 'notice', { text: 'ローカル管理者が残存処理を確認し、作業ディレクトリのロックを解除しました。' });
       store.audit('local', 'session.recover', args[0], null, 'accepted');
     });

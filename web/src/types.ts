@@ -105,6 +105,7 @@ export interface SessionSummary {
   provider: string;
   run: string | null;
   unresolved: boolean;
+  cleanupPending: boolean;
   pending: PendingDialog | null;
   canQueue: boolean;
   stats?: SessionStats | null;

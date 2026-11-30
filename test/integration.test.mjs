@@ -42,7 +42,7 @@ function fake() {
       calls: [], answers: [], settled: false, hold: false,
       sessionFile: join(data, session.id + '.jsonl'),
       emit: handlers.record,
-      close: () => handlers.close({ code: 0, drained: true, supervised: true }),
+      close: (result = {}) => handlers.close({ code: 0, drained: true, supervised: true, ...result }),
       settle(aborted = false) { this.emit({ type: 'agent_settled', aborted }); },
       async call(type, args) {
         this.calls.push({ type, args });
@@ -279,6 +279,55 @@ test('複数端末の受付・同時送信・直列化・承認・停止・復�
   const phoneLog = (await phone(first + '/history?after=0')).data.events;
   assert.deepEqual(pcLog, phoneLog);
   assert.equal(new Set(pcLog.map(event => event.seq)).size, pcLog.length);
+});
+
+test('Pi が終了した時点で結果を表示し、子プロセスの終了まで再開を保留する', async t => {
+  const worker = fake();
+  const app = await fixture(t, 'dev', worker);
+  const folder = safeDirectory(app.directory);
+  const project = registerProject(app.store, folder, folder, 'Android');
+  const { request } = await app.login('スマホ', { projects: '*', control: true });
+  const { data: { target } } = await request('/api/session', command({ project, title: 'アプリを調査' }));
+  const path = '/api/session/' + target;
+  const start = run => request(path + '/instruction', command({ mode: 'start', text: '検証して', run }));
+  const history = async () => (await request(path + '/history')).data;
+  const ready = () => eventually('Pi の指示受付', async () => (await history()).session.canQueue);
+
+  assert.equal((await start()).code, 202);
+  await ready();
+  const agent = worker.agents.get(target);
+  agent.hold = true;
+  agent.emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: '検証しました。' }] } });
+  assert.equal((await history()).session.state, 'running');
+  agent.settle();
+  agent.emit({ type: 'remote_supervisor', state: 'pi_exited', code: 0 });
+  const finishing = await history();
+  assert.equal(finishing.session.state, 'complete');
+  assert.equal(finishing.session.cleanupPending, true);
+  assert.equal(finishing.session.unresolved, true);
+  assert.equal(finishing.session.canQueue, false);
+  assert.equal((await start(finishing.session.run)).code, 409);
+
+  agent.close();
+  const finished = await history();
+  assert.equal(finished.session.cleanupPending, false);
+  assert.equal(finished.session.unresolved, false);
+  assert.deepEqual(finished.events.filter(e => e.kind === 'state' && e.body.state === 'complete'),
+    finishing.events.filter(e => e.kind === 'state' && e.body.state === 'complete'));
+
+  assert.equal((await start(finished.session.run)).code, 202);
+  await ready();
+  const next = worker.agents.get(target);
+  next.hold = true;
+  next.emit({ type: 'tool_execution_start', toolName: 'bash', toolCallId: 'lost-result' });
+  next.settle();
+  next.emit({ type: 'remote_supervisor', state: 'pi_exited', code: 0 });
+  assert.equal((await history()).session.state, 'interrupted');
+  next.close({ drained: false });
+  const interrupted = await history();
+  assert.equal(interrupted.session.state, 'interrupted');
+  assert.equal(interrupted.session.unresolved, true);
+  assert.equal(interrupted.session.cleanupPending, false);
 });
 
 test('再起動は未確定の作業を再実行せず保存履歴を残す', async t => {

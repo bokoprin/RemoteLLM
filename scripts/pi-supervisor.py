@@ -9,8 +9,8 @@ import subprocess
 import sys
 
 
-def report(state):
-    print(json.dumps({"type": "remote_supervisor", "state": state}), flush=True)
+def report(state, **fields):
+    print(json.dumps({"type": "remote_supervisor", "state": state, **fields}), flush=True)
 
 
 def main():
@@ -37,7 +37,8 @@ def main():
         signal.signal(signal.SIGTERM, terminate)
         signal.signal(signal.SIGHUP, terminate)
         status = child.wait()
-        report("pi_exited")
+        code = status if status >= 0 else 128 - status
+        report("pi_exited", code=code)
         while True:
             try:
                 os.waitpid(-1, 0)
@@ -46,7 +47,7 @@ def main():
                     raise
                 break
         report("drained")
-        return status if status >= 0 else 128 - status
+        return code
 
 
 if __name__ == "__main__":

@@ -232,6 +232,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-current-work { padding: 0.25rem clamp(1rem, 4vw, 2.5rem); border-top: 1px solid var(--ag-border); }
 .ag-current-work .ag-activity { max-width: 780px; margin: 0 auto; }
 .ag-current-work .ag-activity-label { color: var(--ag-text); }
+.ag-cleanup-status { font-size: 0.74rem; color: var(--ag-muted); }
 .ag-current-work .ag-activity-body { max-height: min(30dvh, 18rem); overflow-y: auto; }
 .ag-activity-body {
   margin-top: 0.4rem; padding-left: 0.75rem; border-left: 2px solid var(--ag-border); display: grid; gap: 0.45rem;

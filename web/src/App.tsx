@@ -709,7 +709,7 @@ export function App() {
                 {activeSession ? activeSession.title : mode === 'chat' ? 'New Chat' : 'New Conversation'}
               </h1>
               {activeSession && (
-                <span className={`ag-state-pill state-${activeSession.state}`}>
+                <span className={`ag-state-pill state-${activeSession.state}`} role="status">
                   {SESSION_STATES[activeSession.state] ?? activeSession.state}
                 </span>
               )}
@@ -926,6 +926,13 @@ export function App() {
                       onExpandEarlier={expandEarlier(liveActivity.key, liveActivity.startedAt)} loadingEarlier={loadingOlder} />
                   </div>
                 )}
+                {activeSession.unresolved && !activeBusy && (
+                  <div className="ag-current-work ag-cleanup-status">
+                    {activeSession.cleanupPending
+                      ? '子プロセスの終了を待っています。確認後に次の指示を送れます。'
+                      : '残存プロセスの確認が済むまで再開できません。'}
+                  </div>
+                )}
                 {activeSession.pending && (
                   <div className="ag-approval-wrap">
                     <ApprovalCard
@@ -1002,11 +1009,6 @@ export function App() {
                     onChangeDispatchMode={setDispatchMode}
                     stats={activeSession.stats}
                     onOpenContext={() => setRightTab(prev => (prev === 'context' ? null : 'context'))}
-                    note={
-                      activeSession.unresolved && !activeBusy
-                        ? '残存処理を確認するまで再開できません。'
-                        : undefined
-                    }
                     placeholder={activeSession.kind === 'chat' ? 'メッセージを入力...' : '作業内容を指示...'}
                     onStop={() => {
                       void runAction(async () => {

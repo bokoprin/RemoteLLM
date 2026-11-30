@@ -23,15 +23,29 @@ test('途中報告とツール応答は一つの作業ログに集約し、最�
     event(13, 'delivery', { delivery: 'accepted' }),
   ];
   const timeline = buildTimeline(events, 'complete');
-  assert.deepEqual(timeline.map(item => item.kind), ['user', 'user', 'activity', 'assistant']);
-  const group = timeline[2];
+  assert.deepEqual(timeline.map(item => item.kind), ['user', 'user', 'assistant', 'activity']);
+  const group = timeline[3];
   assert.equal(group.startedAt, events[0].time);
   assert.equal(group.endedAt, events[11].time);
   assert.deepEqual(group.steps.filter(step => step.kind === 'progress').map(step => step.seq), [3, 7]);
   assert.deepEqual(group.steps.filter(step => step.kind === 'tool').map(step => [step.tool, step.phase, step.output]), [
     ['read', 'end', 'read result'], ['bash', 'end', '120 ms'],
   ]);
-  assert.equal(timeline.at(-1).text, '計測結果は120 msでした。');
+  assert.equal(timeline[2].text, '計測結果は120 msでした。');
+});
+
+test('過去の作業も Pi の終了時点で計測を止め、子プロセスの待機時間を含めない', () => {
+  const events = [
+    event(1, 'instruction', { text: 'Android アプリを検証して' }),
+    event(2, 'state', { state: 'running', reason: '開始しました。' }),
+    event(10, 'assistant', { text: '検証が完了しました。' }),
+    event(11, 'notice', { text: 'Pi が終了し、WSL 内の子プロセスを確認しています。' }),
+    event(600, 'state', { state: 'complete', reason: '完了しました。' }),
+  ];
+  const group = buildTimeline(events, 'complete').at(-1);
+  assert.equal(group.kind, 'activity');
+  assert.equal(group.active, false);
+  assert.equal(group.endedAt, events[3].time);
 });
 
 test('長い履歴の途中から表示しても実行時間を捏造せず、その後の作業を区切る', () => {

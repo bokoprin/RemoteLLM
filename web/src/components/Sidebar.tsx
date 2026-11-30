@@ -78,6 +78,8 @@ export function Sidebar({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
 
   const normalizedQuery = query.trim().toLowerCase();
+  const canAddProject = home.manage || Boolean(home.projectCreationRoot);
+  const projectAction = home.manage ? 'プロジェクトを追加・管理' : '新規プロジェクトを作成';
 
   const toggleProject = (id: string) => {
     setCollapsed(prev => ({ ...prev, [id]: !prev[id] }));
@@ -333,13 +335,13 @@ export function Sidebar({
                 >
                   <ListFilter size={14} />
                 </button>
-                {home.manage && (
+                {canAddProject && (
                   <button
                     type="button"
                     className="ag-icon-btn"
                     onClick={onOpenManage}
-                    title="プロジェクトを追加・管理"
-                    aria-label="プロジェクトを追加・管理"
+                    title={projectAction}
+                    aria-label={projectAction}
                   >
                     <FolderPlus size={14} />
                   </button>
@@ -350,9 +352,9 @@ export function Sidebar({
             {home.projects.length === 0 ? (
               <div className="ag-empty-projects">
                 <p>プロジェクトがまだ登録されていません。</p>
-                {home.manage && (
+                {canAddProject && (
                   <button type="button" className="ag-btn-secondary" onClick={onOpenManage}>
-                    プロジェクトを追加・作成
+                    {projectAction}
                   </button>
                 )}
               </div>

@@ -1,5 +1,5 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, rmdirSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
 import { extname, join } from 'node:path';
@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
 import { listModels } from './pi.mjs';
 import { Runtime } from './runtime.mjs';
-import { ensureDirectory, listProjectFiles, readProjectFile, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
+import { createProjectDirectory, ensureDirectory, listProjectFiles, projectFolderName, readProjectFile, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
 import { Power } from './power.mjs';
 import { launcherCodePattern, launchSignature, matchingSignature } from './launcher-auth.mjs';
@@ -91,6 +91,7 @@ function cursor(url, name) {
 
 export function createApp(config, store, options = {}) {
   const wake = config.role === 'wake';
+  const creationRoot = device => device?.scopes.control && device.scopes.projects === '*' ? config.remoteProjectRoot ?? null : null;
   const push = wake ? null : new Push(store, config);
   const power = config.gpu ? new Power(store, config.gpu, options) : null;
   let cachedModels = null;
@@ -191,6 +192,7 @@ export function createApp(config, store, options = {}) {
       return send(res, 200, { ...value, projects, sessions: sessions.map(session => runtime.summary(session)), models, presets,
         power: power ? power.status() : null,
         gpuCanShutdown: Boolean(power?.canShutdown()),
+        projectCreationRoot: creationRoot(device),
         control: Boolean(device.scopes.control), manage: Boolean(device.scopes.manage && local), push: push.status(device) });
     }
     if (req.method === 'GET' && path.startsWith('/api/request/')) {
@@ -223,6 +225,31 @@ export function createApp(config, store, options = {}) {
         }
         return send(res, 202, store.request(device, data.request, 'power.stop', { confirm: true },
           () => power.stop(device, data.request)));
+      }
+      if (path === '/api/project/create') {
+        const configuredRoot = creationRoot(device);
+        if (!configuredRoot) throw new Problem(403, 'この端末にはプロジェクトを作成する権限がありません。');
+        const name = projectFolderName(data.name);
+        const parent = safeDirectory(configuredRoot);
+        if (await treeRoot(parent)) throw new Problem(409, 'PC 側で Git 作業ツリーの外にある作成先を指定してください。');
+        device = store.authenticate(key);
+        if (!device) throw new Problem(401, '端末の登録が失効しています。');
+        if (!creationRoot(device)) throw new Problem(403, 'この端末の作成権限がありません。');
+        let created;
+        let result;
+        try {
+          result = store.request(device, data.request, 'project.create', { name }, () => {
+            created = createProjectDirectory(parent, name);
+            const folder = safeDirectory(created);
+            return { target: registerProject(store, folder, folder, name), delivery: 'accepted' };
+          });
+        } catch (error) {
+          if (created) {
+            try { rmdirSync(safeDirectory(created)); } catch { /* Preserve a directory that is no longer empty. */ }
+          }
+          throw error;
+        }
+        return send(res, 201, result);
       }
       if (path === '/api/project/register' || path === '/api/project/remove') {
         if (!local || !device.scopes.manage) throw new Problem(403, 'プロジェクト管理は PC のローカル画面から操作してください。');

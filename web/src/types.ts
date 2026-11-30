@@ -141,6 +141,7 @@ export interface HomeResponse {
   presets?: PromptPreset[];
   control: boolean;
   manage: boolean;
+  projectCreationRoot?: string | null;
   push?: PushStatus;
   power?: PowerStatus | null;
   gpuCanShutdown?: boolean;

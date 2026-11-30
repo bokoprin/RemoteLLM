@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { request as httpRequest } from 'node:http';
 import { createServer as reservePort } from 'node:net';
 import { tmpdir } from 'node:os';
@@ -137,6 +137,42 @@ test('Windowsランチャーはローカルでのみ短時間・一回限りの�
   const expired = (await launch('/internal/launch', { nonce }, signed)).data.code;
   app.store.run('UPDATE launcher_codes SET expires=0');
   assert.equal((await launch('/api/pair', { code: expired })).code, 401);
+});
+
+test('遠隔端末は指定の親フォルダにだけ新規プロジェクトを作成できる', async t => {
+  const root = mkdtempSync(join(tmpdir(), 'remotellm-project-root-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const app = await fixture(t, 'dev', { config: { remoteProjectRoot: root } });
+  const phone = (await app.login('スマホ', { projects: '*', control: true })).request;
+  const scoped = (await app.login('限定端末', { projects: [], control: true })).request;
+  const viewer = (await app.login('閲覧端末', { projects: '*', control: false })).request;
+  const proxy = { 'X-Forwarded-Proto': 'https' };
+  assert.equal((await phone('/api/home', undefined, proxy)).data.projectCreationRoot, root);
+  assert.equal((await scoped('/api/home')).data.projectCreationRoot, null);
+  assert.equal((await viewer('/api/home')).data.projectCreationRoot, null);
+  for (const client of [scoped, viewer]) {
+    assert.equal((await client('/api/project/create', command({ name: '拒否' }), proxy)).code, 403);
+  }
+  for (const name of ['..', '../escape', 'a/b', 'C:\\escape', 'CON.txt', 'LPT¹', '.git', '末尾.', 'a'.repeat(81)]) {
+    assert.equal((await phone('/api/project/create', command({ name }), proxy)).code, 400, name);
+  }
+  mkdirSync(join(root, '既存'));
+  assert.equal((await phone('/api/project/create', command({ name: '既存' }), proxy)).code, 409);
+  assert.equal((await phone('/api/project/register', command({ path: join(root, '他'), create: true }), proxy)).code, 403);
+  const request = command({ name: '新規 プロジェクト', path: join(root, '無視するパス') });
+  const [first, again] = await Promise.all([
+    phone('/api/project/create', request, proxy),
+    phone('/api/project/create', request, proxy),
+  ]);
+  assert.equal(first.code, 201);
+  assert.equal(again.code, 201);
+  assert.equal(first.data.target, again.data.target);
+  assert.equal([first, again].filter(result => result.data.duplicate).length, 1);
+  assert.deepEqual(readdirSync(root).sort(), ['新規 プロジェクト', '既存'].sort());
+  const project = (await phone('/api/home')).data.projects.find(item => item.id === first.data.target);
+  assert.equal(project.name, '新規 プロジェクト');
+  assert.equal(project.path, safeDirectory(join(root, '新規 プロジェクト')));
+  assert.equal((await phone('/api/session', command({ kind: 'coding', project: project.id, title: '最初の作業' }), proxy)).code, 201);
 });
 
 test('未認証・権限外・失効・オリジン・ジャンクションを拒否する', async t => {

@@ -59,6 +59,28 @@ export function ensureDirectory(path) {
   return safeDirectory(base);
 }
 
+export function projectFolderName(name) {
+  const value = typeof name === 'string' ? name.trim() : '';
+  if (!value || value.length > 80 || value.startsWith('.') || value.endsWith('.') ||
+      /[<>:"/\\|?*\x00-\x1f]/.test(value) ||
+      /^(?:con|prn|aux|nul|conin\$|conout\$|com[1-9¹²³]|lpt[1-9¹²³]) *(?:\.|$)/i.test(value)) {
+    throw new Problem(400, 'Windows で使用できるフォルダ名を80文字以内で入力してください。');
+  }
+  return value;
+}
+
+export function createProjectDirectory(parent, name) {
+  const directory = join(safeDirectory(parent), projectFolderName(name));
+  try {
+    mkdirSync(directory);
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Problem(409, '同じ名前のフォルダまたはファイルがあります。');
+    if (['EACCES', 'EPERM'].includes(error.code)) throw new Problem(403, 'この場所にフォルダを作成できません。');
+    throw error;
+  }
+  return directory;
+}
+
 export function contains(parent, child) {
   const prefix = canonical(parent);
   const path = canonical(child);

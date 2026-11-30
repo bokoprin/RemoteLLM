@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 import { homedir } from 'node:os';
-import { resolve, join } from 'node:path';
+import { isAbsolute, resolve, join } from 'node:path';
 
 function url(value, protocols) {
   const parsed = new URL(value);
@@ -63,6 +63,12 @@ export function loadConfig(file) {
     throw new Error('maxConcurrent は 1～8 です。');
   }
   if (role === 'dev') {
+    if (raw.remoteProjectRoot != null) {
+      if (typeof raw.remoteProjectRoot !== 'string' || !isAbsolute(raw.remoteProjectRoot)) {
+        throw new Error('remoteProjectRoot には既存の親フォルダの絶対パスを指定してください。');
+      }
+      config.remoteProjectRoot = raw.remoteProjectRoot;
+    }
     const pi = raw.pi;
     if (!pi || !['native', 'wsl'].includes(pi.mode) ||
         typeof pi.executable !== 'string' || !pi.provider || !pi.model ||

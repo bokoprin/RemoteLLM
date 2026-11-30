@@ -1075,14 +1075,15 @@ export function App() {
       </main>
 
       <ManageProjectModal
-        open={manageOpen}
+        open={manageOpen && Boolean(home.manage || home.projectCreationRoot)}
         activeProjectId={activeProjectId}
+        creationRoot={home.manage ? null : home.projectCreationRoot ?? null}
         onClose={() => setManageOpen(false)}
         onRegister={async (path, name, create) => {
           await runAction(async () => {
             const res = await mutate<{ target: string }>(
-              '/api/project/register',
-              { path, name, create },
+              home.manage ? '/api/project/register' : '/api/project/create',
+              home.manage ? { path, name, create } : { name: path },
               () => showNotice('同じ要求はすでに受け付けられています。'),
               () => setConnected(false),
             );

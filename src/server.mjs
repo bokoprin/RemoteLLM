@@ -1,29 +1,44 @@
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, unlinkSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { hostname } from 'node:os';
+import { extname, join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
+import { listModels } from './pi.mjs';
 import { Runtime } from './runtime.mjs';
-import { ensureDirectory, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
+import { ensureDirectory, listProjectFiles, readProjectFile, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
 import { Power } from './power.mjs';
 import { launcherCodePattern, launchSignature, matchingSignature } from './launcher-auth.mjs';
 
+const DEFAULT_PRESETS = [
+  { id: 'default', name: '標準', prompt: '' },
+  { id: 'concise', name: '簡潔・箇条書き', prompt: '結論を先に述べ、要点を箇条書きで簡潔に整理して回答してください。' },
+  { id: 'research', name: '調査・比較', prompt: '複数の選択肢や根拠を比較し、メリット・デメリットを表形式で整理してください。' },
+  { id: 'translate', name: '文章推敲・翻訳', prompt: '自然な日本語または英語に推敲・翻訳し、必要に応じてトーンの調整案も提示してください。' },
+];
+
 const secret = 'remotellm_device';
-const assets = {
-  '/': ['index.html', 'text/html; charset=utf-8'],
-  '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+const publicAssets = {
   '/sw.js': ['sw.js', 'text/javascript; charset=utf-8'],
-  '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/app.webmanifest': ['app.webmanifest', 'application/manifest+json'],
   '/icon-192.png': ['icon-192.png', 'image/png'],
   '/icon-512.png': ['icon-512.png', 'image/png'],
 };
+const mimeTypes = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.woff2': 'font/woff2',
+  '.json': 'application/json; charset=utf-8',
+};
 
 const headers = {
   'Cache-Control': 'no-store',
-  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+  'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Resource-Policy': 'same-origin',
@@ -38,13 +53,13 @@ function send(res, status, body, extra = {}) {
   }
 }
 
-async function body(req) {
+async function body(req, limit = 256_000) {
   if (req.headers['content-type']?.split(';')[0] !== 'application/json') throw new Problem(415, 'JSON を送信してください。');
   let size = 0;
   const chunks = [];
   for await (const chunk of req.iterator({ destroyOnReturn: false })) {
     size += chunk.length;
-    if (size > 256_000) {
+    if (size > limit) {
       req.resume();
       throw new Problem(413, '要求が大きすぎます。');
     }
@@ -77,11 +92,27 @@ function cursor(url, name) {
 export function createApp(config, store, options = {}) {
   const wake = config.role === 'wake';
   const push = wake ? null : new Push(store, config);
-  const power = wake ? new Power(store, config.gpu, options.probe, options.magicPacket) : null;
-  const runtime = wake ? null : new Runtime(store, config, (session, status) => push.notify(session, status), options.launch);
-  const staticFiles = new Map(Object.entries(assets).map(([route, [file, type]]) =>
+  const power = config.gpu ? new Power(store, config.gpu, options) : null;
+  let cachedModels = null;
+  async function getModels() {
+    if (wake) return [];
+    if (!cachedModels) cachedModels = await listModels(config.pi);
+    return cachedModels;
+  }
+  const resolveModel = (provider, modelId) =>
+    cachedModels?.find(m => m.provider === provider && m.id === modelId) ?? null;
+  const runtime = wake ? null : new Runtime(store, config, (session, status) => push.notify(session, status), options.launch, resolveModel);
+  const staticFiles = new Map(Object.entries(publicAssets).map(([route, [file, type]]) =>
     [route, [readFileSync(new URL('../public/' + file, import.meta.url)), type]]));
-  staticFiles.set('/marked.js', [readFileSync(new URL('../node_modules/marked/lib/marked.esm.js', import.meta.url)), 'text/javascript; charset=utf-8']);
+  const webRoot = new URL('../dist/web/', import.meta.url);
+  staticFiles.set('/', [readFileSync(new URL('index.html', webRoot)), 'text/html; charset=utf-8']);
+  const assetsDir = new URL('assets/', webRoot);
+  if (existsSync(assetsDir)) {
+    for (const file of readdirSync(assetsDir)) {
+      const type = mimeTypes[extname(file).toLowerCase()];
+      if (type) staticFiles.set('/assets/' + file, [readFileSync(new URL(file, assetsDir)), type]);
+    }
+  }
   const expected = new Map([config.localOrigin, config.publicOrigin].filter(Boolean).map(value => [new URL(value).host, value]));
   let pairWindow = Date.now();
   let pairAttempts = 0;
@@ -151,9 +182,15 @@ export function createApp(config, store, options = {}) {
         return send(res, 200, { ...value, power: power.status() });
       }
       const projects = store.all('SELECT id,name,path FROM projects WHERE removed=0 ORDER BY name,id').filter(project => store.visible(device, project.id));
-      const sessions = store.all(`SELECT s.*,p.path FROM sessions s JOIN projects p ON p.id=s.project
-        WHERE p.removed=0 ORDER BY s.updated DESC,s.id`).filter(session => store.visible(device, session.project));
-      return send(res, 200, { ...value, projects, sessions: sessions.map(session => runtime.summary(session)),
+      const sessions = store.all(`SELECT s.*,p.path FROM sessions s LEFT JOIN projects p ON p.id=s.project
+        WHERE (s.kind='chat' OR (p.id IS NOT NULL AND p.removed=0))
+        ORDER BY s.pinned DESC,s.updated DESC,s.id`)
+        .filter(session => session.kind === 'chat' || store.visible(device, session.project));
+      const models = (await getModels()).map(({ provider, id, name, supportsImage }) => ({ provider, id, name, supportsImage }));
+      const presets = store.setting('presets', DEFAULT_PRESETS);
+      return send(res, 200, { ...value, projects, sessions: sessions.map(session => runtime.summary(session)), models, presets,
+        power: power ? power.status() : null,
+        gpuCanShutdown: Boolean(power?.canShutdown()),
         control: Boolean(device.scopes.control), manage: Boolean(device.scopes.manage && local), push: push.status(device) });
     }
     if (req.method === 'GET' && path.startsWith('/api/request/')) {
@@ -163,7 +200,8 @@ export function createApp(config, store, options = {}) {
       return send(res, 200, JSON.parse(row.result));
     }
     if (req.method === 'POST') {
-      const data = await body(req);
+      const instructionMatch = path.match(/^\/api\/session\/([a-f0-9-]{36})\/instruction$/i);
+      const data = await body(req, instructionMatch ? 12_000_000 : 256_000);
       device = store.authenticate(key);
       if (!device) throw new Problem(401, '端末の登録が失効しています。');
       if (wake) {
@@ -175,6 +213,17 @@ export function createApp(config, store, options = {}) {
       }
       if (path === '/api/push') return send(res, 200, push.subscribe(device, data.subscription));
       if (!device.scopes.control) throw new Problem(403, '実行操作の権限がありません。');
+      if (path === '/api/power/start' || path === '/api/power/stop' || path === '/api/power/refresh') {
+        if (!power) throw new Problem(404, 'GPU 電源設定がありません。');
+        if (path.endsWith('/refresh')) return send(res, 200, { power: power.refresh() });
+        if (data.confirm !== true) throw new Problem(400, 'GPU 電源操作の確認が必要です。');
+        if (path.endsWith('/start')) {
+          return send(res, 202, store.request(device, data.request, 'power.start', { confirm: true },
+            () => power.start(device, data.request)));
+        }
+        return send(res, 202, store.request(device, data.request, 'power.stop', { confirm: true },
+          () => power.stop(device, data.request)));
+      }
       if (path === '/api/project/register' || path === '/api/project/remove') {
         if (!local || !device.scopes.manage) throw new Problem(403, 'プロジェクト管理は PC のローカル画面から操作してください。');
         if (path.endsWith('/remove')) {
@@ -194,45 +243,144 @@ export function createApp(config, store, options = {}) {
           target: registerProject(store, folder, root, name), delivery: 'accepted',
         })));
       }
-      if (path === '/api/session') {
-        const project = store.get('SELECT id FROM projects WHERE id=? AND removed=0', String(data.project ?? ''));
-        if (!project || !store.visible(device, project.id)) throw new Problem(404, 'プロジェクトが見つかりません。');
-        const title = cleanText(data.title, 120);
-        return send(res, 201, store.request(device, data.request, 'session.create', { project: project.id, title }, () => {
-          const id = randomUUID();
-          store.run('INSERT INTO sessions(id,project,title,state,updated) VALUES (?,?,?,?,?)', id, project.id, title, 'idle', stamp());
-          return { target: id, delivery: 'accepted' };
+      if (path === '/api/presets') {
+        if (!Array.isArray(data.presets) || data.presets.length === 0 || data.presets.length > 20) {
+          throw new Problem(400, 'プリセット一覧が無効です。');
+        }
+        const cleaned = data.presets.map(item => {
+          if (!item || typeof item !== 'object') throw new Problem(400, 'プリセット形式が無効です。');
+          const id = cleanText(String(item.id ?? ''), 60);
+          const name = cleanText(String(item.name ?? ''), 60);
+          const prompt = typeof item.prompt === 'string' && item.prompt.length <= 4000 && !item.prompt.includes('\0')
+            ? item.prompt.trim()
+            : '';
+          return { id, name, prompt };
+        });
+        return send(res, 200, store.request(device, data.request, 'presets.save', { presets: cleaned }, () => {
+          store.save('presets', cleaned);
+          return { delivery: 'accepted' };
         }));
       }
-      const match = path.match(/^\/api\/session\/([a-f0-9-]{36})\/(instruction|stop|answer|metadata)$/i);
+      if (path === '/api/session') {
+        const kind = data.kind === 'chat' ? 'chat' : 'coding';
+        let projectId = '';
+        if (kind === 'coding') {
+          const project = store.get('SELECT id FROM projects WHERE id=? AND removed=0', String(data.project ?? ''));
+          if (!project || !store.visible(device, project.id)) throw new Problem(404, 'プロジェクトが見つかりません。');
+          projectId = project.id;
+        }
+        const title = cleanText(data.title, 120);
+        const models = await getModels();
+        let chosenProvider = config.pi.provider;
+        let chosenModel = config.pi.model;
+        if (data.provider !== undefined || data.model !== undefined) {
+          const found = models.find(m => m.provider === data.provider && m.id === data.model);
+          if (!found) throw new Problem(400, '指定されたモデルは利用できません。');
+          chosenProvider = found.provider;
+          chosenModel = found.id;
+        }
+        const autoTitle = data.autoTitle === true ? 1 : 0;
+        const pinned = data.pinned === true ? 1 : 0;
+        const webSearch = data.webSearch === true ? 1 : 0;
+        const systemPrompt = typeof data.systemPrompt === 'string' && data.systemPrompt.length <= 4000 && !data.systemPrompt.includes('\0')
+          ? data.systemPrompt.trim()
+          : '';
+        return send(res, 201, store.request(device, data.request, 'session.create',
+          { kind, project: projectId, title, provider: chosenProvider, model: chosenModel, autoTitle, pinned, webSearch, systemPrompt }, () => {
+            const id = randomUUID();
+            store.run(
+              'INSERT INTO sessions(id,project,title,state,updated,provider,model,auto_title,kind,pinned,web_search,system_prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',
+              id, projectId, title, 'idle', stamp(), chosenProvider, chosenModel, autoTitle, kind, pinned, webSearch, systemPrompt,
+            );
+            return { target: id, delivery: 'accepted' };
+          }));
+      }
+      const match = path.match(/^\/api\/session\/([a-f0-9-]{36})\/(instruction|stop|answer|metadata|compact|delete)$/i);
       if (!match) throw new Problem(404, '操作が見つかりません。');
       const session = store.session(device, match[1]);
       const action = match[2];
+      const models = action === 'metadata' ? await getModels() : null;
       const apply = () => {
         if (action === 'instruction') {
-          const text = cleanText(data.text, 32_000);
+          const allowedImages = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
+          const rawImages = Array.isArray(data.images) ? data.images : [];
+          if (rawImages.length > 4) throw new Problem(400, '画像は一度に 4 枚まで添付できます。');
+          const images = rawImages.map(img => {
+            if (!img || typeof img.mimeType !== 'string' || !allowedImages.has(img.mimeType) ||
+                typeof img.data !== 'string' || !img.data.length || img.data.length > 8_500_000 ||
+                !/^[A-Za-z0-9+/=]+$/.test(img.data)) {
+              throw new Problem(400, '添付画像の形式またはサイズが無効です。');
+            }
+            return { type: 'image', data: img.data, mimeType: img.mimeType };
+          });
+          const rawText = typeof data.text === 'string' && data.text.trim() ? data.text : (images.length ? '添付画像を確認してください。' : '');
+          const text = cleanText(rawText, 32_000);
           if (!['start', 'steer', 'follow_up'].includes(data.mode) || /^\/\w/m.test(text)) {
             throw new Problem(400, '操作モードが無効です。GUI からのスラッシュコマンドは未対応です。');
           }
           if (data.mode === 'start') {
             if ((data.run ?? null) !== session.run) throw new Problem(409, '実行状態が変わりました。最新状態を確認してください。');
-            return runtime.start(session, data.request, text);
+            return runtime.start(session, data.request, text, images);
           }
-          return runtime.queuedInstruction(session, data.request, data.run, data.mode, text);
+          return runtime.queuedInstruction(session, data.request, data.run, data.mode, text, images);
         }
         if (action === 'stop') return runtime.stop(session, data.request, data.run);
         if (action === 'answer') return runtime.answer(session, data.request, data);
+        if (action === 'compact') return runtime.compact(session, data.request);
+        if (action === 'delete') {
+          if (activeStates.has(session.state) || session.unresolved) {
+            throw new Problem(409, '実行中または未確定のセッションは削除できません。');
+          }
+          store.run('DELETE FROM events WHERE session=?', session.id);
+          store.run('DELETE FROM sessions WHERE id=?', session.id);
+          const sessionFile = join(config.data, 'pi', `${session.id}.jsonl`);
+          if (existsSync(sessionFile)) {
+            try { unlinkSync(sessionFile); } catch {}
+          }
+          return { target: session.id, delivery: 'accepted' };
+        }
         if (typeof data.archived !== 'boolean' || (data.archived && activeStates.has(session.state))) {
           throw new Problem(409, 'アーカイブ操作が無効です。');
         }
         const title = cleanText(data.title, 120);
-        store.run('UPDATE sessions SET title=?,archived=?,updated=? WHERE id=?', title, Number(data.archived), stamp(), session.id);
+        let nextProvider = session.provider || config.pi.provider;
+        let nextModel = session.model || config.pi.model;
+        if (data.provider !== undefined || data.model !== undefined) {
+          if (activeStates.has(session.state)) throw new Problem(409, '実行中はモデルを変更できません。');
+          const found = models.find(m => m.provider === data.provider && m.id === data.model);
+          if (!found) throw new Problem(400, '指定されたモデルは利用できません。');
+          nextProvider = found.provider;
+          nextModel = found.id;
+        }
+        const nextPinned = typeof data.pinned === 'boolean' ? Number(data.pinned) : Number(Boolean(session.pinned));
+        const nextWebSearch = typeof data.webSearch === 'boolean' ? Number(data.webSearch) : Number(Boolean(session.web_search));
+        const nextSystemPrompt = typeof data.systemPrompt === 'string' && data.systemPrompt.length <= 4000 && !data.systemPrompt.includes('\0')
+          ? data.systemPrompt.trim()
+          : (session.system_prompt ?? '');
+        if ((nextWebSearch !== Number(Boolean(session.web_search)) || nextSystemPrompt !== (session.system_prompt ?? '')) &&
+            activeStates.has(session.state)) {
+          throw new Problem(409, '実行中は Web 検索やシステムプロンプトを変更できません。');
+        }
+        const manualTitleChanged = title !== session.title;
+        store.run(
+          'UPDATE sessions SET title=?,archived=?,provider=?,model=?,auto_title=?,pinned=?,web_search=?,system_prompt=?,updated=? WHERE id=?',
+          title, Number(data.archived), nextProvider, nextModel, manualTitleChanged ? 0 : (session.auto_title ?? 0),
+          nextPinned, nextWebSearch, nextSystemPrompt, stamp(), session.id,
+        );
         return { target: session.id, delivery: 'accepted' };
       };
       const { request, ...payload } = data;
       return send(res, 202, store.request(device, request, `session.${action}`, { session: session.id, ...payload }, apply));
     }
     if (wake) throw new Problem(404, '操作が見つかりません。');
+    const projMatch = path.match(/^\/api\/project\/([a-f0-9-]{36})\/(files|file)$/i);
+    if (projMatch) {
+      const proj = store.get('SELECT id,path FROM projects WHERE id=? AND removed=0', projMatch[1]);
+      if (!proj || !store.visible(device, proj.id)) throw new Problem(404, 'プロジェクトが見つかりません。');
+      const rel = url.searchParams.get('path') ?? '';
+      if (projMatch[2] === 'files') return send(res, 200, listProjectFiles(proj.path, rel));
+      return send(res, 200, await readProjectFile(proj.path, rel));
+    }
     const match = path.match(/^\/api\/session\/([a-f0-9-]{36})\/(history|review)$/i);
     if (!match) throw new Problem(404, '操作が見つかりません。');
     const session = store.session(device, match[1]);

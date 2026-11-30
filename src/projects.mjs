@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -184,4 +184,68 @@ export async function review(cwd) {
     truncated: new Set([...records(result[3]).map(file => file.path), ...records(result[0]).map(file => file.path), ...paths]).size > 250,
     diff: result[2], staged: base === 'index' ? result[4] : undefined,
   };
+}
+
+function resolveProjectSubpath(projectPath, relPath = '') {
+  const root = safeDirectory(projectPath);
+  if (typeof relPath !== 'string' || relPath.includes('\0') || relPath.includes('\\') || relPath.includes(':')) {
+    throw new Problem(400, 'パスが無効です。');
+  }
+  const clean = relPath.replace(/^\/+|\/+$/g, '');
+  if (!clean) return { root, target: root, rel: '' };
+  const parts = clean.split('/');
+  if (parts.some(part => !part || part === '.' || part === '..')) {
+    throw new Problem(400, '相対パスに無効な要素が含まれています。');
+  }
+  let current = root;
+  for (const part of parts) {
+    current = join(current, part);
+    let info;
+    try { info = lstatSync(current); } catch { throw new Problem(404, 'ファイルまたはフォルダが見つかりません。'); }
+    if (info.isSymbolicLink()) throw new Problem(400, 'シンボリックリンクは参照できません。');
+  }
+  const real = realpathSync.native(current);
+  if (!contains(root, real)) throw new Problem(403, 'プロジェクト外のパスは参照できません。');
+  return { root, target: real, rel: parts.join('/') };
+}
+
+export function listProjectFiles(projectPath, relPath = '') {
+  const { target, rel } = resolveProjectSubpath(projectPath, relPath);
+  const info = lstatSync(target);
+  if (!info.isDirectory()) throw new Problem(400, 'ディレクトリではありません。');
+  const raw = readdirSync(target, { withFileTypes: true });
+  const entries = [];
+  for (const item of raw) {
+    if (item.name === '.git' || item.name === 'node_modules' || item.isSymbolicLink()) continue;
+    const childPath = join(target, item.name);
+    let childInfo;
+    try { childInfo = lstatSync(childPath); } catch { continue; }
+    if (childInfo.isSymbolicLink()) continue;
+    if (childInfo.isDirectory()) {
+      entries.push({ name: item.name, path: rel ? `${rel}/${item.name}` : item.name, kind: 'dir', size: 0 });
+    } else if (childInfo.isFile()) {
+      entries.push({ name: item.name, path: rel ? `${rel}/${item.name}` : item.name, kind: 'file', size: childInfo.size });
+    }
+  }
+  entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
+  return { path: rel, entries: entries.slice(0, 200), truncated: entries.length > 200 };
+}
+
+export async function readProjectFile(projectPath, relPath) {
+  const { target, rel } = resolveProjectSubpath(projectPath, relPath);
+  if (!rel) throw new Problem(400, 'ファイルを指定してください。');
+  const info = lstatSync(target);
+  if (!info.isFile()) throw new Problem(400, 'ファイルではありません。');
+  const maxBytes = 256 * 1024;
+  const file = await open(target, 'r');
+  try {
+    const buffer = Buffer.alloc(Math.min(info.size, maxBytes));
+    const { bytesRead } = await file.read(buffer, 0, buffer.length, 0);
+    const data = buffer.subarray(0, bytesRead);
+    if (data.includes(0)) return { path: rel, binary: true, size: info.size, content: '', truncated: false };
+    const content = new TextDecoder('utf-8', { fatal: false }).decode(data);
+    return { path: rel, binary: false, size: info.size, content, truncated: info.size > maxBytes };
+  } finally {
+    await file.close();
+  }
 }

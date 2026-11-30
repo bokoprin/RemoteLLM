@@ -1,0 +1,121 @@
+import { useEffect, useState } from 'react';
+import { ChevronRight, ChevronDown, Terminal, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
+import { SESSION_STATES } from '../api';
+import type { ActivityTurn, ToolStep } from '../timeline';
+import { MarkdownView } from './MarkdownView';
+
+function formatElapsed(start: string | null, end: number): string {
+  if (!start) return '';
+  const seconds = Math.max(0, Math.floor((end - Date.parse(start)) / 1000));
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor(seconds / 60) % 60;
+  return [hours ? `${hours}時間` : '', minutes ? `${minutes}分` : '', `${seconds % 60}秒`].filter(Boolean).join('');
+}
+
+function currentToolLabel(tool: ToolStep): string {
+  let args: Record<string, unknown> | null = null;
+  try { args = JSON.parse(tool.args ?? 'null'); } catch { /* An incomplete log still has a tool name. */ }
+  const path = typeof args?.path === 'string' ? args.path.split(/[\\/]/).pop() : '';
+  const command = typeof args?.command === 'string' ? args.command.trim().split(/\r?\n/, 1)[0] : '';
+  switch (tool.tool) {
+    case 'read': return 'ファイルを読み取り中' + (path ? ` · ${path}` : '');
+    case 'edit': return '変更を適用中' + (path ? ` · ${path}` : '');
+    case 'write': return 'ファイルを書き込み中' + (path ? ` · ${path}` : '');
+    case 'bash': return 'コマンドを実行中' + (command ? ` · ${command.slice(0, 90)}${command.length > 90 ? '…' : ''}` : '');
+    default: return `${tool.tool} を実行中`;
+  }
+}
+
+function ToolDetails({ tool }: { tool: ToolStep }) {
+  const ended = tool.phase === 'end';
+  return (
+    <details className="ag-tool-item">
+      <summary className="ag-tool-summary">
+        <Terminal size={13} />
+        <span className="ag-tool-name">{tool.tool}</span>
+        <span className={`ag-tool-status ${tool.failed ? 'is-fail' : ended ? 'is-ok' : 'is-run'}`}>
+          {ended ? (tool.failed ? <XCircle size={13} /> : <CheckCircle2 size={13} />) :
+            tool.phase !== 'unknown' && <Loader2 size={13} className="ag-spin" />}
+          {tool.phase === 'unknown' ? '結果不明' : !ended ? '実行中' :
+            `${tool.failed ? '失敗' : '完了'}${tool.exitCode != null ? ` (${tool.exitCode})` : ''}`}
+        </span>
+      </summary>
+      {tool.args && <pre className="ag-tool-pre">{tool.args}</pre>}
+      {tool.output && <pre className="ag-tool-pre">{tool.output}</pre>}
+    </details>
+  );
+}
+
+export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loadingEarlier }: {
+  group: ActivityTurn;
+  streaming?: boolean;
+  onNotice: (text: string) => void;
+  onExpandEarlier?: () => void;
+  loadingEarlier?: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!group.active) return;
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [group.active]);
+
+  const tools = group.steps.filter(step => step.kind === 'tool');
+  const recent = group.steps.slice().reverse();
+  const running = recent.find(step => step.kind === 'tool' && (step.phase === 'start' || step.phase === 'update'));
+  const error = recent.find(step => step.kind === 'log' && step.error);
+  const failed = tools.filter(tool => tool.failed).length;
+  const hasError = Boolean(error || failed);
+  const elapsed = formatElapsed(group.startedAt, group.active ? now : Date.parse(group.endedAt));
+  let label = '作業ログ';
+  if (group.active) {
+    if (group.state === 'queued') label = '実行枠を待機中';
+    else if (group.state === 'waiting') label = '入力・承認を待っています';
+    else if (group.state === 'stopping') label = '停止処理中';
+    else if (running?.kind === 'tool') label = currentToolLabel(running);
+    else if (streaming) label = '回答を生成中';
+    else if (tools.length) label = 'ツールの結果を確認中';
+    else if (group.steps.some(step => step.kind === 'log' && step.text === 'Pi に指示が適用されました。')) label = 'Pi が処理中';
+    else label = 'Pi を準備中';
+  } else {
+    if (group.state && ['stopped', 'failed', 'interrupted'].includes(group.state)) label += ` · ${SESSION_STATES[group.state]}`;
+    if (tools.length) label += ` · ツール ${tools.length}件`;
+  }
+
+  return (
+    <section className="ag-activity">
+      <button type="button" className={`ag-activity-toggle${hasError ? ' is-error' : ''}`}
+        onClick={() => {
+          if (!open) onExpandEarlier?.();
+          setOpen(!open);
+        }} aria-expanded={open}>
+        {group.active && <Loader2 size={13} className="ag-spin" aria-hidden="true" />}
+        <span className="ag-activity-label">{label}</span>
+        {elapsed && <span className="ag-activity-elapsed">{elapsed}</span>}
+        {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+      </button>
+      {hasError && (
+        <div className="ag-activity-error">
+          {error?.kind === 'log' ? error.text : `失敗したツール ${failed}件`}
+        </div>
+      )}
+      {open && (
+        <div className="ag-activity-body">
+          {onExpandEarlier && (
+            <button type="button" className="ag-older-btn" onClick={onExpandEarlier} disabled={loadingEarlier}>
+              {loadingEarlier ? '作業の前半を読み込み中…' : '作業の前半を読み込む'}
+            </button>
+          )}
+          {group.steps.map(step => step.kind === 'tool' ? <ToolDetails key={step.seq} tool={step} /> : (
+            <div key={step.seq} className={`ag-activity-log${step.kind === 'log' && step.error ? ' is-error' : ''}`}>
+              <span className="ag-activity-time">{new Date(step.time).toLocaleTimeString()}</span>
+              {step.kind === 'progress' ? <MarkdownView text={step.text} onNotice={onNotice} /> : <span>{step.text}</span>}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { activeStates, Problem } from './store.mjs';
 import { canonical, contains, safeDirectory, treeRoot } from './projects.mjs';
-import { launchPi } from './pi.mjs';
+import { launchPi, summarizeTitle } from './pi.mjs';
 
 const dialogs = new Set(['select', 'confirm', 'input', 'editor']);
 const passiveEvents = new Set(['agent_start', 'turn_start', 'turn_end', 'message_start', 'agent_end']);
@@ -20,11 +20,13 @@ const overlap = (a, b) => contains(a, b) || contains(b, a);
 const sameUrl = (a, b) => typeof a === 'string' && a.replace(/\/$/, '') === b.replace(/\/$/, '');
 
 export class Runtime {
-  constructor(store, config, notify = () => {}, launch = launchPi) {
+  constructor(store, config, notify = () => {}, launch = launchPi, resolveModel = null, summarize = summarizeTitle) {
     this.store = store;
     this.config = config;
     this.notify = notify;
     this.launch = launch;
+    this.resolveModel = resolveModel;
+    this.summarize = summarize;
     this.runs = new Map();
     this.waiting = [];
     this.closing = false;
@@ -44,24 +46,51 @@ export class Runtime {
 
   summary(session) {
     const run = this.runs.get(session.id);
+    let stats = null;
+    if (session.stats) {
+      try { stats = JSON.parse(session.stats); } catch { stats = null; }
+    }
     return {
       id: session.id, project: session.project, title: session.title, state: session.state,
       updated: session.updated, archived: Boolean(session.archived), path: session.path, piId: session.pi_id,
-      model: this.config.pi.model, provider: this.config.pi.provider, run: session.run,
+      model: session.model || this.config.pi.model, provider: session.provider || this.config.pi.provider, run: session.run,
       unresolved: Boolean(session.unresolved), pending: run?.dialog ?? null, canQueue: Boolean(run?.accepting),
+      stats,
+      kind: session.kind || 'coding',
+      pinned: Boolean(session.pinned),
+      webSearch: Boolean(session.web_search),
+      systemPrompt: session.system_prompt ?? '',
     };
   }
 
-  start(session, id, text) {
+  compact(session, id) {
+    if (this.closing) throw new Problem(503, '実行管理が停止処理中です。');
+    if (activeStates.has(session.state) || session.unresolved || session.archived || !session.pi_id) {
+      throw new Problem(409, 'このセッションではコンテキスト圧縮を実行できません。');
+    }
+    const run = randomUUID();
+    this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
+    this.store.state(session.id, 'queued', 'コンテキスト圧縮の実行枠を待っています。');
+    this.waiting.push({ session: { ...session, run }, id, text: '', images: [], mode: 'compact' });
+    setImmediate(() => this.drain());
+    return { target: session.id, run, delivery: 'queued' };
+  }
+
+  start(session, id, text, images = []) {
     if (this.closing) throw new Problem(503, '実行管理が停止処理中です。');
     if (activeStates.has(session.state) || session.unresolved || session.archived) {
       throw new Problem(409, 'このセッションでは新しい実行を開始できません。');
     }
     const run = randomUUID();
     this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
-    this.store.event(session.id, 'instruction', { text: redact(text, 32_000), mode: 'start', request: id });
+    this.store.event(session.id, 'instruction', {
+      text: redact(text, 32_000),
+      mode: 'start',
+      request: id,
+      ...(images.length ? { images: images.map(img => ({ mimeType: img.mimeType })) } : {}),
+    });
     this.store.state(session.id, 'queued', '実行枠または作業フォルダの空きを待っています。');
-    this.waiting.push({ session: { ...session, run }, id, text });
+    this.waiting.push({ session: { ...session, run }, id, text, images });
     setImmediate(() => this.drain());
     return { target: session.id, run, delivery: 'queued' };
   }
@@ -69,10 +98,11 @@ export class Runtime {
   drain() {
     clearTimeout(this.retry);
     if (this.closing) return;
-    const reserved = this.store.all('SELECT s.id,p.root FROM sessions s JOIN projects p ON s.project=p.id WHERE s.unresolved=1');
+    const reserved = this.store.all("SELECT s.id,p.root FROM sessions s JOIN projects p ON s.project=p.id WHERE s.unresolved=1 AND s.kind!='chat'");
     for (let i = 0; i < this.waiting.length && this.runs.size < this.config.maxConcurrent;) {
       const entry = this.waiting[i];
-      if (reserved.some(item => overlap(item.root, entry.session.root))) {
+      const isChat = entry.session.kind === 'chat';
+      if (this.runs.has(entry.session.id) || (!isChat && reserved.some(item => overlap(item.root, entry.session.root)))) {
         i++;
         continue;
       }
@@ -80,7 +110,7 @@ export class Runtime {
       const run = { ...entry, dialog: null, accepting: false, stop: false, activeTools: new Map() };
       this.store.state(run.session.id, 'running', 'Pi を起動しています。', 1);
       this.runs.set(run.session.id, run);
-      reserved.push({ root: run.session.root });
+      if (!isChat) reserved.push({ root: run.session.root });
       void this.run(run);
     }
     if (this.waiting.length && this.runs.size < this.config.maxConcurrent) {
@@ -92,10 +122,12 @@ export class Runtime {
   async run(run) {
     const session = run.session;
     try {
-      const path = safeDirectory(session.path);
-      const root = (await treeRoot(path)) ?? path;
-      if (canonical(path) !== canonical(session.path) || canonical(root) !== canonical(session.root)) {
-        throw new Error('登録時の作業ツリーと一致しません。ローカルで登録を見直してください。');
+      if (session.kind !== 'chat') {
+        const path = safeDirectory(session.path);
+        const root = (await treeRoot(path)) ?? path;
+        if (canonical(path) !== canonical(session.path) || canonical(root) !== canonical(session.root)) {
+          throw new Error('登録時の作業ツリーと一致しません。ローカルで登録を見直してください。');
+        }
       }
       if (run.stop || this.closing) {
         this.finish(run, 'stopped', 'Pi を起動する前に停止しました。');
@@ -106,8 +138,11 @@ export class Runtime {
         close: result => this.closed(run, result),
       });
       const state = await run.pi.call('get_state', {}, 25_000);
-      if (state.model?.provider !== this.config.pi.provider || state.model?.id !== this.config.pi.model ||
-          !sameUrl(state.model?.baseUrl, this.config.pi.baseUrl)) {
+      const expectedProvider = session.provider || this.config.pi.provider;
+      const expectedModel = session.model || this.config.pi.model;
+      const expectedBaseUrl = this.resolveModel?.(expectedProvider, expectedModel)?.baseUrl || this.config.pi.baseUrl;
+      if (state.model?.provider !== expectedProvider || state.model?.id !== expectedModel ||
+          !sameUrl(state.model?.baseUrl, expectedBaseUrl)) {
         throw new Error('Pi のプロバイダー、モデルまたは接続先が設定値と一致しません。');
       }
       if (!state.sessionId || state.sessionFile !== run.pi.sessionFile ||
@@ -121,7 +156,19 @@ export class Runtime {
         return;
       }
       this.store.result(run.id, { delivery: 'sending' });
-      const response = await run.pi.call('prompt', { message: run.text }, 30_000);
+      if (run.mode === 'compact') {
+        const compacted = await run.pi.call('compact', {}, 60_000);
+        this.delivery(run, run.id, 'accepted');
+        await this.refreshStats(run);
+        const before = compacted?.tokensBefore ? `${Math.round(compacted.tokensBefore / 1000)}k` : '?';
+        const after = compacted?.estimatedTokensAfter ? `${Math.round(compacted.estimatedTokensAfter / 1000)}k` : '?';
+        this.store.event(session.id, 'notice', { text: `コンテキストを圧縮しました（${before} → ${after} tokens）。` });
+        if (!run.terminal) run.terminal = ['complete', 'コンテキストの圧縮が完了しました。'];
+        run.pi.end();
+        return;
+      }
+      const promptArgs = run.images?.length ? { message: run.text, images: run.images } : { message: run.text };
+      const response = await run.pi.call('prompt', promptArgs, 30_000);
       this.delivery(run, run.id, response.disposition ?? 'accepted');
       if (!run.stop && !run.terminal && response.disposition !== 'handled') run.accepting = true;
       if (response.disposition === 'handled' && !run.terminal) {
@@ -148,12 +195,17 @@ export class Runtime {
     });
   }
 
-  queuedInstruction(session, request, runId, mode, text) {
+  queuedInstruction(session, request, runId, mode, text, images = []) {
     const run = this.runs.get(session.id);
     if (!run?.accepting || run.stop || runId !== session.run || !['running', 'waiting'].includes(session.state)) {
       throw new Problem(409, '実行状態が変わりました。最新状態を確認してください。');
     }
-    this.store.event(session.id, 'instruction', { text: redact(text, 32_000), mode, request });
+    this.store.event(session.id, 'instruction', {
+      text: redact(text, 32_000),
+      mode,
+      request,
+      ...(images.length ? { images: images.map(img => ({ mimeType: img.mimeType })) } : {}),
+    });
     // Dispatch before another browser request can change the run, after the database commit.
     queueMicrotask(async () => {
       try {
@@ -161,7 +213,8 @@ export class Runtime {
           this.delivery(run, request, 'failed', '実行が終了したため送信されませんでした。');
           return;
         }
-        const data = await run.pi.call(mode, { message: text });
+        const args = images.length ? { message: text, images } : { message: text };
+        const data = await run.pi.call(mode, args);
         this.delivery(run, request, data.disposition ?? 'accepted');
       } catch (error) {
         this.delivery(run, request, error.rejected ? 'failed' : 'unknown', redact(error.message));
@@ -268,12 +321,16 @@ export class Runtime {
       const content = message.message;
       if (content?.role === 'assistant') {
         const text = outputText(content.content);
-        if (text) this.store.event(id, 'assistant', { text });
+        if (text) {
+          run.lastAssistantText = text;
+          this.store.event(id, 'assistant', { text });
+        }
         else this.store.event(id, 'stream_end', {});
         if (content.stopReason === 'error') {
           run.error = redact(content.errorMessage) || 'モデルによる処理が失敗しました。';
           this.store.event(id, 'model_error', { text: run.error });
         } else if (content.stopReason !== 'aborted') run.error = null;
+        void this.refreshStats(run);
       } else if (content?.role === 'user' && outputText(content.content)) {
         this.store.event(id, 'applied', { text: outputText(content.content, 32_000) });
       }
@@ -335,7 +392,9 @@ export class Runtime {
       run.terminal ??= run.stop || message.aborted
         ? ['stopped', 'Pi が中断を報告しました。']
         : run.error ? ['failed', run.error] : ['complete', 'Pi が実行の完了を報告しました。'];
-      if (!run.stop) run.pi.end();
+      void this.refreshStats(run).finally(() => {
+        if (!run.stop) run.pi.end();
+      });
       return;
     }
     if (type === 'remote_supervisor') {
@@ -345,6 +404,27 @@ export class Runtime {
     this.store.event(id, 'notice', {
       text: type === 'remote_diagnostic' ? `Pi の診断を検出しました（${message.source}）。` : `Pi イベント: ${redact(type, 120)}`,
     });
+  }
+
+  async refreshStats(run) {
+    if (!run.pi || run.stop) return;
+    try {
+      const stats = await run.pi.call('get_session_stats', {}, 8_000);
+      if (stats && typeof stats === 'object' && (stats.contextUsage || stats.tokens)) {
+        const summary = {
+          tokens: stats.tokens ?? null,
+          cost: typeof stats.cost === 'number' ? stats.cost : null,
+          contextUsage: stats.contextUsage ?? null,
+          userMessages: stats.userMessages ?? null,
+          assistantMessages: stats.assistantMessages ?? null,
+          toolCalls: stats.toolCalls ?? null,
+          totalMessages: stats.totalMessages ?? null,
+        };
+        this.store.run('UPDATE sessions SET stats=? WHERE id=?', JSON.stringify(summary), run.session.id);
+      }
+    } catch {
+      // Ignore stats failure during shutdown or unsupported mock.
+    }
   }
 
   flush(run) {
@@ -384,6 +464,25 @@ export class Runtime {
       }
     });
     if (['complete', 'failed', 'interrupted'].includes(state)) void this.notify(run.session, state);
+    if (state === 'complete' && run.mode !== 'compact' && run.session.auto_title === 1 && run.lastAssistantText && this.summarize) {
+      const sid = run.session.id;
+      const userText = run.text;
+      const assistantText = run.lastAssistantText;
+      const sessionSnapshot = { ...run.session };
+      void Promise.resolve(this.summarize(this.config.pi, sessionSnapshot, userText, assistantText))
+        .then(title => {
+          const clean = typeof title === 'string' ? title.trim().slice(0, 120) : '';
+          if (clean) {
+            this.store.run('UPDATE sessions SET title=?,auto_title=0,updated=? WHERE id=? AND auto_title=1',
+              clean, new Date().toISOString(), sid);
+          } else {
+            this.store.run('UPDATE sessions SET auto_title=0 WHERE id=? AND auto_title=1', sid);
+          }
+        })
+        .catch(() => {
+          this.store.run('UPDATE sessions SET auto_title=0 WHERE id=? AND auto_title=1', sid);
+        });
+    }
     this.drain();
   }
 

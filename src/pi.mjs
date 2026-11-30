@@ -1,6 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -29,6 +30,34 @@ export async function verifyPi(config) {
   if (stdout.trim() !== config.version) throw new Error('Pi のバージョンが検証対象と一致しません。');
 }
 
+export function keepWslAlive(config) {
+  if (config?.mode !== 'wsl') return () => {};
+  let stopped = false;
+  let child = null;
+  let timer = null;
+  const start = () => {
+    if (stopped) return;
+    child = spawn('wsl.exe', [...wslPrefix(config), '--exec', '/bin/sleep', 'infinity'], {
+      windowsHide: true, stdio: 'ignore',
+    });
+    child.unref();
+    child.on('error', () => {});
+    child.on('exit', () => {
+      child = null;
+      if (!stopped) {
+        timer = setTimeout(start, 3000);
+        timer.unref();
+      }
+    });
+  };
+  start();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    if (child && !child.killed) child.kill();
+  };
+}
+
 export async function checkLease(config, data, id) {
   if (config.mode !== 'wsl') return;
   const directory = await wslPath(config, join(data, 'pi'));
@@ -36,22 +65,104 @@ export async function checkLease(config, data, id) {
     { windowsHide: true, timeout: 10_000 });
 }
 
+export async function listModels(config) {
+  const fallback = [{
+    provider: config.provider,
+    id: config.model,
+    name: config.model,
+    baseUrl: config.baseUrl,
+    supportsImage: true,
+  }];
+  try {
+    let raw = '';
+    if (config.mode === 'wsl') {
+      const { stdout } = await exec('wsl.exe', [...wslPrefix(config), '--exec', '/bin/sh', '-c', 'cat "$HOME/.pi/agent/models.json" 2>/dev/null || true'],
+        { windowsHide: true, timeout: 8_000 });
+      raw = stdout;
+    } else {
+      const file = join(homedir(), '.pi', 'agent', 'models.json');
+      if (existsSync(file)) raw = readFileSync(file, 'utf8');
+    }
+    if (!raw.trim()) return fallback;
+    const parsed = JSON.parse(raw);
+    const providers = parsed?.providers;
+    if (!providers || typeof providers !== 'object') return fallback;
+    const list = [];
+    for (const [provider, info] of Object.entries(providers)) {
+      if (!info || typeof info.baseUrl !== 'string' || !Array.isArray(info.models)) continue;
+      for (const m of info.models) {
+        if (!m || typeof m.id !== 'string') continue;
+        list.push({
+          provider,
+          id: m.id,
+          name: typeof m.name === 'string' && m.name ? m.name : m.id,
+          baseUrl: info.baseUrl,
+          supportsImage: !Array.isArray(m.input) || m.input.includes('image'),
+        });
+      }
+    }
+    if (!list.length) return fallback;
+    const hasDefault = list.some(m => m.provider === config.provider && m.id === config.model);
+    if (!hasDefault) list.unshift(fallback[0]);
+    return list;
+  } catch {
+    return fallback;
+  }
+}
+
+export async function summarizeTitle(config, session, userText, assistantText) {
+  const provider = session.provider || config.provider;
+  const model = session.model || config.model;
+  const systemPrompt = '以下のやり取りから、簡潔な日本語の会話タイトル（24文字以内、鍵括弧や引用符や改行なし）を1行だけ出力してください。';
+  const snippet = `ユーザー: ${String(userText ?? '').slice(0, 600)}\nアシスタント: ${String(assistantText ?? '').slice(0, 800)}`;
+  const args = [
+    ...(config.args ?? []),
+    '--no-session', '--no-tools', '--no-extensions', '--no-mcp',
+    '--thinking', 'off', '--print',
+    '--provider', provider, '--model', model,
+    '--system-prompt', systemPrompt,
+    snippet,
+  ];
+  try {
+    const wsl = config.mode === 'wsl';
+    const { stdout } = await exec(
+      wsl ? 'wsl.exe' : config.executable,
+      wsl ? [...wslPrefix(config), '--exec', config.executable, ...args] : args,
+      { windowsHide: true, timeout: 20_000, maxBuffer: 256 * 1024 },
+    );
+    const line = stdout.split(/\r?\n/).map(s => s.trim()).find(Boolean) ?? '';
+    const cleaned = line.replace(/^["'「『【]+|["'」』】]+$/g, '').trim();
+    if (!cleaned || cleaned.length > 80) return cleaned ? cleaned.slice(0, 60) : null;
+    return cleaned;
+  } catch {
+    return null;
+  }
+}
+
 export async function launchPi(config, data, session, handlers) {
   const directory = join(data, 'pi');
   mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const isChat = session.kind === 'chat';
+  const cwd = isChat ? join(data, 'chat-cwd') : session.path;
+  if (isChat) mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const wsl = config.mode === 'wsl';
   const base = wsl ? await wslPath(config, directory) : directory;
   const sessionFile = wsl ? `${base}/${session.id}.jsonl` : join(base, `${session.id}.jsonl`);
+  const provider = session.provider || config.provider;
+  const model = session.model || config.model;
   const args = [
     ...(config.args ?? []), '--mode', 'rpc', '--session', sessionFile,
-    '--provider', config.provider, '--model', config.model,
+    '--provider', provider, '--model', model,
+    ...(isChat ? ['--no-builtin-tools'] : []),
+    ...(!session.web_search ? ['--no-mcp'] : []),
+    ...(session.system_prompt ? ['--append-system-prompt', session.system_prompt] : []),
     ...(config.extension ? ['--extension', config.extension] : []),
   ];
   const child = wsl
-    ? spawn('wsl.exe', [...wslPrefix(config), '--cd', session.path, '--exec', '/usr/bin/python3',
+    ? spawn('wsl.exe', [...wslPrefix(config), '--cd', cwd, '--exec', '/usr/bin/python3',
       await wslPath(config, supervisor), `${base}/${session.id}.lease`, config.executable, ...args],
     { windowsHide: true, stdio: 'pipe' })
-    : spawn(config.executable, args, { cwd: session.path, windowsHide: true, stdio: 'pipe' });
+    : spawn(config.executable, args, { cwd, windowsHide: true, stdio: 'pipe' });
   const connection = new PiConnection(child, handlers, sessionFile, wsl);
   connection.sessionExists = () => existsSync(join(directory, `${session.id}.jsonl`));
   return connection;

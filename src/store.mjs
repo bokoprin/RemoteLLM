@@ -32,7 +32,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS sessions (
         id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
         updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, run TEXT,
-        pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0
+        pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0,
+        provider TEXT, model TEXT, auto_title INTEGER NOT NULL DEFAULT 0, stats TEXT,
+        kind TEXT NOT NULL DEFAULT 'coding', pinned INTEGER NOT NULL DEFAULT 0,
+        web_search INTEGER NOT NULL DEFAULT 0, system_prompt TEXT
       );
       CREATE TABLE IF NOT EXISTS events (
         seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
@@ -55,6 +58,15 @@ export class Store {
         action TEXT NOT NULL, target TEXT, request TEXT, outcome TEXT NOT NULL
       );
     `);
+    const cols = new Set(this.all('PRAGMA table_info(sessions)').map(c => c.name));
+    if (!cols.has('provider')) this.db.exec('ALTER TABLE sessions ADD COLUMN provider TEXT');
+    if (!cols.has('model')) this.db.exec('ALTER TABLE sessions ADD COLUMN model TEXT');
+    if (!cols.has('auto_title')) this.db.exec('ALTER TABLE sessions ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0');
+    if (!cols.has('stats')) this.db.exec('ALTER TABLE sessions ADD COLUMN stats TEXT');
+    if (!cols.has('kind')) this.db.exec("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'coding'");
+    if (!cols.has('pinned')) this.db.exec('ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
+    if (!cols.has('web_search')) this.db.exec('ALTER TABLE sessions ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0');
+    if (!cols.has('system_prompt')) this.db.exec('ALTER TABLE sessions ADD COLUMN system_prompt TEXT');
   }
   get(sql, ...args) { return this.db.prepare(sql).get(...args); }
   all(sql, ...args) { return this.db.prepare(sql).all(...args); }
@@ -148,9 +160,13 @@ export class Store {
     return device.scopes.projects === '*' || device.scopes.projects?.includes(project);
   }
   session(device, id) {
-    const row = this.get(`SELECT s.*,p.path,p.root,p.name AS project_name
-      FROM sessions s JOIN projects p ON s.project=p.id WHERE s.id=? AND p.removed=0`, id);
-    if (!row || !this.visible(device, row.project)) throw new Problem(404, 'セッションが見つかりません。');
+    const row = this.get(`SELECT s.*,p.path,p.root,p.name AS project_name,p.removed AS project_removed
+      FROM sessions s LEFT JOIN projects p ON s.project=p.id WHERE s.id=?`, id);
+    if (!row) throw new Problem(404, 'セッションが見つかりません。');
+    if (row.kind === 'chat') return row;
+    if (!row.path || row.project_removed !== 0 || !this.visible(device, row.project)) {
+      throw new Problem(404, 'セッションが見つかりません。');
+    }
     return row;
   }
   request(device, id, action, payload, apply) {

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from './config.mjs';
 import { registerProject, removeProject, safeDirectory, treeRoot } from './projects.mjs';
 import { idPattern, Store, token } from './store.mjs';
-import { checkLease, verifyPi } from './pi.mjs';
+import { checkLease, keepWslAlive, verifyPi } from './pi.mjs';
 import { createApp } from './server.mjs';
 
 const argv = process.argv.slice(2);
@@ -55,11 +55,13 @@ async function main() {
     const release = acquire(config.data, controlFile);
     process.once('exit', release);
     if (config.role === 'dev') await verifyPi(config.pi);
+    const stopWsl = config.role === 'dev' ? keepWslAlive(config.pi) : () => {};
     const stopSecret = token();
     let stopping = false;
     const shutdown = () => {
       if (stopping) return;
       stopping = true;
+      stopWsl();
       runtime?.shutdown();
       server.close();
       const began = Date.now();

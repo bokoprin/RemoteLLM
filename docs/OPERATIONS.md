@@ -83,6 +83,8 @@ WSL の既存 `qwen-gpu-tunnel.service` は LAN 経路から GPU のループバ
 
 自宅LANに有線で到達でき、GPU・ノートPC停止時にも通電とネット接続が続く機器を選ぶ。Node.js を実行できる Linux 機器を前提とする。管理者権限は OS の初期設定に使い、常駐は専用の一般ユーザーで稼働させる。
 
+開発画面から GPU を正常停止する場合は、Windows 側の `config.local.json` の `gpu.shutdownSshTarget` に `user@hostname` を指定できる。Windows の OpenSSH がホスト鍵を確認済みで、対象ユーザーが `sudo -n /sbin/poweroff` を実行できることが前提。ON 操作は従来の WoL 経路を使用する。OFF 操作では SSH の受付と、その後に SSH へ到達できるかを表示する。物理的な電源状態の確認は管理機器などで行う。
+
 1. `npm ci --omit=dev` で導入し、`config.wake.example.json` を中継用の設定にコピーする。実機の有線 MAC、対象 LAN のブロードキャスト、GPU の tailnet SSH アドレス、モデル、API キーファイルを指定する。キーは中継専用ユーザーだけが読めるファイルに置く。GPU を検証した実環境では `enp4s0`、MAC `D8:43:AE:12:D1:4E`、LAN `192.168.10.0/24`。
 2. 中継自身から GPU へ、SSH のローカルポート転送を別サービスで維持する。たとえば中継の専用ユーザーで `ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:18080:127.0.0.1:18080 user@gpu-name.example.ts.net` を使用する。GPU 停止後の復帰に備え、`Restart=always` と `RestartSec=5` を設定する。GPU 側の SSH 鍵の権限とループバック推論ポート転送先を制限する。
 3. 中継を `node src/cli.mjs --config /etc/remotellm/wake.json serve` で起動し、中継側で `node src/cli.mjs --config /etc/remotellm/wake.json device-issue "スマートフォン" wake` を実行する。必要なら PC 向けコードも発行する。Tailscale の HTTPS を有効にして、各端末で中継の画面を登録する。端末解除も中継側の CLI で実施する。

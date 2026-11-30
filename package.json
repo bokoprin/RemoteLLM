@@ -8,7 +8,8 @@
   },
   "scripts": {
     "start": "node src/cli.mjs serve",
-    "build": "node scripts/check.mjs",
+    "dev:web": "vite",
+    "build": "vite build && node scripts/check.mjs",
     "build:launcher": "powershell -NoProfile -File scripts/build-launcher.ps1",
     "test": "node --test test/*.test.mjs"
   },
@@ -17,6 +18,14 @@
     "web-push": "3.6.7"
   },
   "devDependencies": {
-    "playwright-core": "1.65.1"
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "lucide-react": "^1.83.0",
+    "playwright-core": "1.65.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
   }
 }

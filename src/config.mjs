@@ -17,6 +17,31 @@ export function origin(value, protocols = ['https:']) {
   return parsed.origin;
 }
 
+function parseGpu(gpu, requireWakeFields) {
+  if (!gpu || !/^([\da-f]{2}:){5}[\da-f]{2}$/i.test(gpu.mac) || isIP(gpu.broadcast) !== 4 ||
+      !gpu.model || !gpu.apiBase || (requireWakeFields && (!gpu.healthUrl || !gpu.keyFile))) {
+    throw new Error('固定 GPU 設定が不足しています。');
+  }
+  const api = url(gpu.apiBase, ['http:', 'https:']);
+  const parsed = {
+    ...gpu,
+    apiBase: api.href.replace(/\/$/, ''),
+    healthUrl: gpu.healthUrl ? url(gpu.healthUrl, ['http:', 'https:']).href : null,
+    agentUrl: gpu.agentUrl ? url(gpu.agentUrl, ['http:', 'https:']).href.replace(/\/$/, '') : null,
+    deadlineMs: gpu.deadlineMs ?? 300_000,
+  };
+  if (!Number.isInteger(parsed.deadlineMs) || parsed.deadlineMs < 1000 || parsed.deadlineMs > 900_000) {
+    throw new Error('GPU 起動の待機時間が無効です。');
+  }
+  if (gpu.network && (typeof gpu.network.host !== 'string' || !Number.isInteger(gpu.network.port) ||
+      gpu.network.port < 1 || gpu.network.port > 65535)) throw new Error('GPU の到達確認設定が無効です。');
+  if (gpu.shutdownSshTarget !== undefined && (typeof gpu.shutdownSshTarget !== 'string' ||
+      !/^[A-Za-z_][A-Za-z0-9_.-]*@[A-Za-z0-9](?:[A-Za-z0-9.-]*[A-Za-z0-9])?$/.test(gpu.shutdownSshTarget))) {
+    throw new Error('GPU の電源停止用 SSH 接続先は user@hostname 形式で指定してください。');
+  }
+  return parsed;
+}
+
 export function loadConfig(file) {
   const raw = JSON.parse(readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
   const role = raw.role ?? 'dev';
@@ -49,22 +74,9 @@ export function loadConfig(file) {
       throw new Error('Windows の native モードでは Node 実行ファイルと CLI の args を指定してください。');
     }
     config.pi = { ...pi, baseUrl: url(pi.baseUrl, ['http:', 'https:']).href, version: pi.version ?? '1.6.0' };
+    if (raw.gpu) config.gpu = parseGpu(raw.gpu, false);
   } else {
-    const gpu = raw.gpu;
-    if (!gpu || !/^([\da-f]{2}:){5}[\da-f]{2}$/i.test(gpu.mac) || isIP(gpu.broadcast) !== 4 ||
-        !gpu.model || !gpu.healthUrl || !gpu.apiBase || !gpu.keyFile) throw new Error('固定 GPU 設定が不足しています。');
-    const api = url(gpu.apiBase, ['http:', 'https:']);
-    config.gpu = {
-      ...gpu,
-      apiBase: api.href.replace(/\/$/, ''),
-      healthUrl: url(gpu.healthUrl, ['http:', 'https:']).href,
-      deadlineMs: gpu.deadlineMs ?? 300_000,
-    };
-    if (!Number.isInteger(config.gpu.deadlineMs) || config.gpu.deadlineMs < 1000 || config.gpu.deadlineMs > 900_000) {
-      throw new Error('GPU 起動の待機時間が無効です。');
-    }
-    if (gpu.network && (typeof gpu.network.host !== 'string' || !Number.isInteger(gpu.network.port) ||
-        gpu.network.port < 1 || gpu.network.port > 65535)) throw new Error('GPU の到達確認設定が無効です。');
+    config.gpu = parseGpu(raw.gpu, true);
   }
   return config;
 }

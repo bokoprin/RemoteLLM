@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, readdir } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, parse, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { activeStates, Problem } from './store.mjs';
@@ -85,6 +85,36 @@ export function contains(parent, child) {
   const prefix = canonical(parent);
   const path = canonical(child);
   return prefix === path || path.startsWith(prefix.endsWith(sep) ? prefix : prefix + sep);
+}
+
+export function remoteProjectDirectory(configuredRoot, relative) {
+  if (typeof relative !== 'string' || relative.length > 1024 ||
+      (relative !== '' && relative.split('/').some(part => !part || part.startsWith('.') || /[<>:"\\|?*\x00-\x1f]/.test(part)))) {
+    throw new Problem(400, 'プロジェクトフォルダの相対パスが無効です。');
+  }
+  const root = safeDirectory(configuredRoot);
+  const folder = safeDirectory(join(root, relative));
+  if (!contains(root, folder)) throw new Problem(403, '設定されたプロジェクトフォルダ内を指定してください。');
+  return { root, folder };
+}
+
+export async function listProjectFolders(store, configuredRoot, relative) {
+  const { root, folder } = remoteProjectDirectory(configuredRoot, relative);
+  const [worktree, entries] = await Promise.all([
+    treeRoot(folder),
+    readdir(folder, { withFileTypes: true }).catch(() => { throw new Problem(403, 'フォルダの一覧を取得できません。'); }),
+  ]);
+  remoteProjectDirectory(configuredRoot, relative);
+  const projects = new Map(store.all('SELECT id,name,path FROM projects WHERE removed=0')
+    .map(({ id, name, path }) => [canonical(path), { id, name }]));
+  const folders = entries.filter(entry => entry.isDirectory() && !entry.name.startsWith('.'))
+    .sort((a, b) => a.name.localeCompare(b.name, 'ja', { numeric: true }))
+    .map(entry => ({ name: entry.name, project: projects.get(canonical(join(folder, entry.name))) ?? null }));
+  const insideWorktree = Boolean(worktree && canonical(worktree) !== canonical(folder));
+  return {
+    root, folders, project: projects.get(canonical(folder)) ?? null,
+    canCreate: !worktree, canRegister: Boolean(relative && !insideWorktree), insideWorktree,
+  };
 }
 
 async function git(cwd, args, maxBuffer = 1024 * 1024, overrides = []) {

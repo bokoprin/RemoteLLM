@@ -6,14 +6,12 @@ import type { HomeResponse, PowerStatus, PromptPreset, SessionSummary } from '..
 export function ManageProjectModal({
   open,
   activeProjectId,
-  creationRoot,
   onClose,
   onRegister,
   onRemove,
 }: {
   open: boolean;
   activeProjectId: string | null;
-  creationRoot: string | null;
   onClose: () => void;
   onRegister: (path: string, name: string, create: boolean) => Promise<void>;
   onRemove: (projectId: string) => Promise<void>;
@@ -33,12 +31,11 @@ export function ManageProjectModal({
 
   if (!open) return null;
 
-  const title = creationRoot ? '新規プロジェクトを作成' : 'プロジェクトを追加・管理';
   return (
-    <div className="ag-modal-backdrop" role="dialog" aria-modal="true" aria-label={title}>
+    <div className="ag-modal-backdrop" role="dialog" aria-modal="true" aria-label="プロジェクトを追加・管理">
       <div className="ag-modal">
         <div className="ag-modal-head">
-          <h2>{title}</h2>
+          <h2>プロジェクトを追加・管理</h2>
           <button type="button" className="ag-icon-btn" onClick={onClose} aria-label="閉じる">
             <X size={16} />
           </button>
@@ -55,43 +52,38 @@ export function ManageProjectModal({
             }
           }}
         >
-          {creationRoot && <p className="ag-project-creation-root">作成先 <code>{creationRoot}</code></p>}
-          <label htmlFor="folder-path">{creationRoot ? 'フォルダ名' : 'Windows のフォルダ'}</label>
+          <label htmlFor="folder-path">Windows のフォルダ</label>
           <input
             id="folder-path"
             required
-            maxLength={creationRoot ? 80 : 1024}
+            maxLength={1024}
             spellCheck={false}
             value={path}
             onChange={e => setPath(e.target.value)}
-            placeholder={creationRoot ? 'my-project' : 'C:\\shinsuke\\app\\my-project'}
+            placeholder="C:\shinsuke\app\my-project"
             autoFocus
           />
-          {!creationRoot && (
-            <>
-              <label htmlFor="folder-name">表示名（任意）</label>
-              <input
-                id="folder-name"
-                maxLength={120}
-                value={name}
-                onChange={e => setName(e.target.value)}
-                placeholder="空欄ならフォルダ名を使用"
-              />
-              <label className="ag-checkbox">
-                <input type="checkbox" checked={create} onChange={e => setCreate(e.target.checked)} />
-                <span>フォルダが存在しない場合は新規作成する</span>
-              </label>
-            </>
-          )}
+          <label htmlFor="folder-name">表示名（任意）</label>
+          <input
+            id="folder-name"
+            maxLength={120}
+            value={name}
+            onChange={e => setName(e.target.value)}
+            placeholder="空欄ならフォルダ名を使用"
+          />
+          <label className="ag-checkbox">
+            <input type="checkbox" checked={create} onChange={e => setCreate(e.target.checked)} />
+            <span>フォルダが存在しない場合は新規作成する</span>
+          </label>
           <div className="ag-modal-actions">
             <button type="button" className="ag-btn-secondary" onClick={onClose}>
               閉じる
             </button>
             <button type="submit" className="ag-btn-primary" disabled={busy || !path.trim()}>
-              {creationRoot ? '作成' : '登録'}
+              登録
             </button>
           </div>
-          {!creationRoot && activeProjectId && (
+          {activeProjectId && (
             <button
               type="button"
               className="ag-btn-danger"

@@ -79,7 +79,7 @@ export function Sidebar({
 
   const normalizedQuery = query.trim().toLowerCase();
   const canAddProject = home.manage || Boolean(home.projectCreationRoot);
-  const projectAction = home.manage ? 'プロジェクトを追加・管理' : '新規プロジェクトを作成';
+  const projectAction = home.manage ? 'プロジェクトを追加・管理' : 'プロジェクトフォルダを開く';
 
   const toggleProject = (id: string) => {
     setCollapsed(prev => ({ ...prev, [id]: !prev[id] }));

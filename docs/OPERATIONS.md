@@ -53,7 +53,7 @@ Register-ScheduledTask -TaskName 'RemoteLLM' -Action $remoteLlmAction -Trigger $
 5. スマホのブラウザで開発の HTTPS URL を開き、Windows で発行したスマホ用コードを入力する。中継の HTTPS URL は中継側で発行した別のコードを使う。iPhone では Safari の共有メニューからホーム画面に追加する。Android では使用ブラウザのインストール操作を選べる。ホーム画面アプリと通常のブラウザで登録状態が異なる場合は、使う方で登録する。
 6. 開発画面の「端末設定」で通知を有効にし、OS 側でも許可する。完了・失敗・入力要求を通知から開けるか確認する。iOS/iPadOS のホーム画面 Web App での Web Push は 16.4 以降が対象。通知はブラウザの Push サービスへ送る固定ラベルとセッション UUID のみで構成される。設定の `pushSubject` に運用者の連絡先 URL または `mailto:` を指定できる。 [Apple Web Push](https://developer.apple.com/documentation/usernotifications/sending-web-push-notifications-in-web-apps-and-browsers) [Tailscale Serve](https://tailscale.com/docs/reference/tailscale-cli/serve)
 
-スマホで新規フォルダを作成するには、Windows の `config.local.json` の `remoteProjectRoot` に、Git 作業ツリーの外にある既存フォルダの絶対パスを設定する。全プロジェクトの操作権限を持つ端末の「Projects」に新規作成ボタンが表示される。フォルダ名を入力すると、設定先の直下に空のフォルダを作成し、プロジェクトとして登録する。
+スマホでプロジェクトフォルダを選ぶには、Windows の `config.local.json` の `remoteProjectRoot` に、Git 作業ツリーの外にある既存フォルダの絶対パスを設定する。全プロジェクトの操作権限を持つ端末で「Projects」のフォルダ追加アイコンを押すと、設定先から階層をたどり、各フォルダの登録状況を確認できる。「このフォルダを登録」で既存フォルダを登録でき、「新規フォルダ」で表示中のフォルダに作成して登録できる。Git のプロジェクトは作業ツリーのルートフォルダで登録する。
 
 個人 tailnet 向けの接続許可の例。既存ネットワークの管理経路とサービスは個別に点検する。
 

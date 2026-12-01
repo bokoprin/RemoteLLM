@@ -7,7 +7,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
 import { listModels } from './pi.mjs';
 import { Runtime } from './runtime.mjs';
-import { createProjectDirectory, ensureDirectory, listProjectFiles, projectFolderName, readProjectFile, registerProject, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
+import { canonical, createProjectDirectory, ensureDirectory, listProjectFiles, listProjectFolders, projectFolderName, readProjectFile, registerProject, remoteProjectDirectory, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
 import { Power } from './power.mjs';
 import { launcherCodePattern, launchSignature, matchingSignature } from './launcher-auth.mjs';
@@ -195,6 +195,15 @@ export function createApp(config, store, options = {}) {
         projectCreationRoot: creationRoot(device),
         control: Boolean(device.scopes.control), manage: Boolean(device.scopes.manage && local), push: push.status(device) });
     }
+    if (req.method === 'GET' && !wake && path === '/api/project/folders') {
+      const configuredRoot = creationRoot(device);
+      if (!configuredRoot) throw new Problem(403, 'この端末にはプロジェクトフォルダを閲覧する権限がありません。');
+      const result = await listProjectFolders(store, configuredRoot, url.searchParams.get('folder') ?? '');
+      device = store.authenticate(key);
+      if (!device) throw new Problem(401, '端末の登録が失効しています。');
+      if (!creationRoot(device)) throw new Problem(403, 'この端末にはプロジェクトフォルダを閲覧する権限がありません。');
+      return send(res, 200, result);
+    }
     if (req.method === 'GET' && path.startsWith('/api/request/')) {
       const id = path.slice('/api/request/'.length);
       const row = idPattern.test(id) && store.get('SELECT result FROM requests WHERE id=? AND device=?', id, device.id);
@@ -226,22 +235,32 @@ export function createApp(config, store, options = {}) {
         return send(res, 202, store.request(device, data.request, 'power.stop', { confirm: true },
           () => power.stop(device, data.request)));
       }
-      if (path === '/api/project/create') {
+      if (path === '/api/project/create' || path === '/api/project/register-folder') {
         const configuredRoot = creationRoot(device);
-        if (!configuredRoot) throw new Problem(403, 'この端末にはプロジェクトを作成する権限がありません。');
-        const name = projectFolderName(data.name);
-        const parent = safeDirectory(configuredRoot);
-        if (await treeRoot(parent)) throw new Problem(409, 'PC 側で Git 作業ツリーの外にある作成先を指定してください。');
+        if (!configuredRoot) throw new Problem(403, 'この端末にはプロジェクトを登録する権限がありません。');
+        const create = path.endsWith('/create');
+        const relative = data.folder === undefined ? '' : data.folder;
+        const name = create ? projectFolderName(data.name) : '';
+        const { folder } = remoteProjectDirectory(configuredRoot, relative);
+        if (!create && !relative) throw new Problem(400, '登録するサブフォルダを指定してください。');
+        const worktree = await treeRoot(folder);
+        if (create && worktree) throw new Problem(409, '新規プロジェクトは Git 作業ツリーの外に作成してください。');
+        if (worktree && canonical(worktree) !== canonical(folder)) {
+          throw new Problem(409, 'Git 作業ツリーはルートフォルダを登録してください。');
+        }
         device = store.authenticate(key);
         if (!device) throw new Problem(401, '端末の登録が失効しています。');
-        if (!creationRoot(device)) throw new Problem(403, 'この端末の作成権限がありません。');
+        if (!creationRoot(device)) throw new Problem(403, 'この端末にはプロジェクトを登録する権限がありません。');
+        const current = remoteProjectDirectory(configuredRoot, relative);
+        if (canonical(current.folder) !== canonical(folder)) throw new Problem(409, 'フォルダの場所が変わりました。');
+        const payload = create ? (relative ? { folder: relative, name } : { name }) : { folder: relative };
         let created;
         let result;
         try {
-          result = store.request(device, data.request, 'project.create', { name }, () => {
-            created = createProjectDirectory(parent, name);
-            const folder = safeDirectory(created);
-            return { target: registerProject(store, folder, folder, name), delivery: 'accepted' };
+          result = store.request(device, data.request, create ? 'project.create' : 'project.register-folder', payload, () => {
+            if (create) created = createProjectDirectory(folder, name);
+            const projectFolder = created ? safeDirectory(created) : folder;
+            return { target: registerProject(store, projectFolder, worktree ?? projectFolder, name), delivery: 'accepted' };
           });
         } catch (error) {
           if (created) {

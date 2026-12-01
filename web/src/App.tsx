@@ -41,6 +41,7 @@ import { RightPanel, type RightPanelTab } from './components/RightPanel';
 import { Composer } from './components/Composer';
 import { ApprovalCard } from './components/ApprovalCard';
 import { DeviceSettingsModal, GpuPowerModal, ManageProjectModal, PresetModal, SessionSettingsModal } from './components/Modals';
+import { ProjectExplorer } from './components/ProjectExplorer';
 import { PairView, PowerView } from './components/AuthPowerViews';
 
 const ALLOWED_IMAGE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
@@ -430,6 +431,21 @@ export function App() {
     } finally {
       setMutating(false);
     }
+  };
+
+  const openProject = (projectId: string) => {
+    setManageOpen(false);
+    navigateTo(null, projectId);
+  };
+
+  const registerFolder = async (route: string, data: Record<string, unknown>) => {
+    const result = await mutate<{ target: string }>(
+      route, data,
+      () => showNotice('同じ要求はすでに受け付けられています。'),
+      () => setConnected(false),
+    );
+    openProject(result.target);
+    await refreshHome();
   };
 
   const handleLoadOlder = async (throughWorkStart = false) => {
@@ -1074,22 +1090,23 @@ export function App() {
         </div>
       </main>
 
+      {manageOpen && !home.manage && home.projectCreationRoot && (
+        <ProjectExplorer
+          root={home.projectCreationRoot}
+          onClose={() => setManageOpen(false)}
+          onOpen={openProject}
+          onRegister={folder => registerFolder('/api/project/register-folder', { folder })}
+          onCreate={(folder, name) => registerFolder('/api/project/create', { folder, name })}
+        />
+      )}
+
       <ManageProjectModal
-        open={manageOpen && Boolean(home.manage || home.projectCreationRoot)}
+        open={manageOpen && home.manage}
         activeProjectId={activeProjectId}
-        creationRoot={home.manage ? null : home.projectCreationRoot ?? null}
         onClose={() => setManageOpen(false)}
         onRegister={async (path, name, create) => {
           await runAction(async () => {
-            const res = await mutate<{ target: string }>(
-              home.manage ? '/api/project/register' : '/api/project/create',
-              home.manage ? { path, name, create } : { name: path },
-              () => showNotice('同じ要求はすでに受け付けられています。'),
-              () => setConnected(false),
-            );
-            setManageOpen(false);
-            navigateTo(null, res.target);
-            await refreshHome();
+            await registerFolder('/api/project/register', { path, name, create });
             requestAnimationFrame(() => welcomeInputRef.current?.focus());
           });
         }}

@@ -175,6 +175,66 @@ test('遠隔端末は指定の親フォルダにだけ新規プロジェクト�
   assert.equal((await phone('/api/session', command({ kind: 'coding', project: project.id, title: '最初の作業' }), proxy)).code, 201);
 });
 
+test('遠隔端末は設定された階層をたどり、既存または新規のフォルダを登録できる', async t => {
+  const app = await fixture(t);
+  const root = join(app.directory, 'projects');
+  const category = join(root, '分類');
+  const existing = join(category, '既存');
+  const repo = join(root, 'GitRepo');
+  const outside = join(app.directory, 'outside');
+  app.config.remoteProjectRoot = root;
+  for (const directory of [existing, join(repo, 'src'), outside, join(root, '.hidden')]) {
+    mkdirSync(directory, { recursive: true });
+  }
+  execFileSync('git', ['init', '-q', repo], { windowsHide: true });
+  symlinkSync(outside, join(root, '外部リンク'), process.platform === 'win32' ? 'junction' : 'dir');
+  writeFileSync(join(root, 'メモ.txt'), 'file');
+  const pcProject = registerProject(app.store, safeDirectory(repo), safeDirectory(repo), 'Git のプロジェクト');
+  const phone = (await app.login('スマホ', { projects: '*', control: true })).request;
+  const limited = (await app.login('限定操作', { projects: [pcProject], control: true })).request;
+  const readOnly = (await app.login('閲覧', { projects: '*', control: false })).request;
+  const proxy = { 'X-Forwarded-Proto': 'https' };
+  const browse = (folder = '', client = phone) => client(`/api/project/folders?folder=${encodeURIComponent(folder)}`, undefined, proxy);
+  const register = (folder, client = phone) => client('/api/project/register-folder', command({ folder }), proxy);
+  const create = (folder, name) => phone('/api/project/create', command({ folder, name }), proxy);
+
+  assert.equal((await browse('', app.client())).code, 401);
+  for (const client of [limited, readOnly]) {
+    assert.equal((await browse('', client)).code, 403);
+    assert.equal((await register('分類/既存', client)).code, 403);
+  }
+  const top = (await browse()).data;
+  assert.equal(top.root, safeDirectory(root));
+  assert.equal(top.canRegister, false);
+  assert.equal(top.canCreate, true);
+  assert.deepEqual(top.folders,
+    [{ name: 'GitRepo', project: { id: pcProject, name: 'Git のプロジェクト' } }, { name: '分類', project: null }]);
+  for (const folder of ['../outside', outside, '/分類', '分類/../GitRepo', '外部リンク', '.hidden', 'GitRepo/.git']) {
+    assert.equal((await browse(folder)).code, 400);
+    assert.equal((await register(folder)).code, 400);
+  }
+  assert.equal((await register('')).code, 400);
+  assert.equal((await browse('GitRepo')).data.canCreate, false);
+  assert.equal((await browse('GitRepo/src')).data.canRegister, false);
+  assert.equal((await register('GitRepo/src')).code, 409);
+  assert.equal((await create('GitRepo/src', '拒否')).code, 409);
+  assert.equal((await create('外部リンク', '拒否')).code, 400);
+  assert.deepEqual(readdirSync(outside), []);
+
+  assert.deepEqual((await browse('分類')).data.folders, [{ name: '既存', project: null }]);
+  const registration = await register('分類/既存');
+  assert.equal(registration.code, 201);
+  assert.equal((await register('分類/既存')).code, 409);
+  assert.equal((await create('分類', '既存')).code, 409);
+  const creation = await create('分類', '新しいプロジェクト');
+  assert.equal(creation.code, 201);
+  const listing = (await browse('分類')).data;
+  assert.equal(listing.folders.find(entry => entry.name === '既存').project.id, registration.data.target);
+  assert.equal(listing.folders.find(entry => entry.name === '新しいプロジェクト').project.id, creation.data.target);
+  assert.equal(app.store.get('SELECT path FROM projects WHERE id=?', creation.data.target).path,
+    safeDirectory(join(category, '新しいプロジェクト')));
+});
+
 test('未認証・権限外・失効・オリジン・ジャンクションを拒否する', async t => {
   const app = await fixture(t);
   const folder = join(app.directory, '日本語 開発');

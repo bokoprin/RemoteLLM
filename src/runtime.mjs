@@ -17,6 +17,7 @@ function redact(value, limit = 4000) {
 }
 
 const overlap = (a, b) => contains(a, b) || contains(b, a);
+const COMPACT_INSTRUCTIONS = '完了済みフェーズは1行に圧縮し、重複見出しや重複リストを作らず、ユーザーの制約・設計判断・未解決の失敗・変更中ファイルと次の手順を優先して簡潔に残してください。';
 const sameUrl = (a, b) => typeof a === 'string' && a.replace(/\/$/, '') === b.replace(/\/$/, '');
 
 export class Runtime {
@@ -28,6 +29,7 @@ export class Runtime {
     this.resolveModel = resolveModel;
     this.summarize = summarize;
     this.runs = new Map();
+    this.lastMetrics = new Map();
     this.waiting = [];
     this.closing = false;
     store.transaction(() => {
@@ -50,6 +52,20 @@ export class Runtime {
     if (session.stats) {
       try { stats = JSON.parse(session.stats); } catch { stats = null; }
     }
+    let metrics = this.lastMetrics.get(session.id) ?? null;
+    if (run?.metrics) {
+      const m = run.metrics;
+      const now = Date.now();
+      const delta = Math.max(0, now - m.phaseSince);
+      metrics = {
+        phase: m.phase,
+        llmMs: m.llmMs + (m.phase === 'llm' ? delta : 0),
+        toolMs: m.toolMs + (m.phase === 'tool' ? delta : 0),
+        compactionMs: m.compactionMs + (m.phase === 'compaction' ? delta : 0),
+        toolCount: m.toolCount,
+        activeTool: m.activeTool,
+      };
+    }
     return {
       id: session.id, project: session.project, title: session.title, state: session.state,
       updated: session.updated, archived: Boolean(session.archived), path: session.path, piId: session.pi_id,
@@ -57,6 +73,7 @@ export class Runtime {
       unresolved: Boolean(session.unresolved), cleanupPending: Boolean(run?.workFinished),
       pending: run?.dialog ?? null, canQueue: Boolean(run?.accepting),
       stats,
+      metrics,
       kind: session.kind || 'coding',
       pinned: Boolean(session.pinned),
       webSearch: Boolean(session.web_search),
@@ -158,13 +175,24 @@ export class Runtime {
       }
       this.store.result(run.id, { delivery: 'sending' });
       if (run.mode === 'compact') {
-        const compacted = await run.pi.call('compact', {}, 60_000);
-        this.delivery(run, run.id, 'accepted');
-        await this.refreshStats(run);
-        const before = compacted?.tokensBefore ? `${Math.round(compacted.tokensBefore / 1000)}k` : '?';
-        const after = compacted?.estimatedTokensAfter ? `${Math.round(compacted.estimatedTokensAfter / 1000)}k` : '?';
-        this.store.event(session.id, 'notice', { text: `コンテキストを圧縮しました（${before} → ${after} tokens）。` });
-        if (!run.terminal) run.terminal = ['complete', 'コンテキストの圧縮が完了しました。'];
+        this.switchPhase(run, 'compaction');
+        try {
+          const compacted = await run.pi.call('compact', { customInstructions: COMPACT_INSTRUCTIONS }, 120_000);
+          this.delivery(run, run.id, 'accepted');
+          await this.refreshStats(run);
+          const before = compacted?.tokensBefore ? `${Math.round(compacted.tokensBefore / 1000)}k` : '?';
+          const after = compacted?.estimatedTokensAfter ? `${Math.round(compacted.estimatedTokensAfter / 1000)}k` : '?';
+          this.store.event(session.id, 'notice', { text: `コンテキストを圧縮しました（${before} → ${after} tokens）。` });
+          if (!run.terminal) run.terminal = ['complete', 'コンテキストの圧縮が完了しました。'];
+        } catch (err) {
+          if (/nothing to compact|too small/i.test(String(err?.message ?? ''))) {
+            this.delivery(run, run.id, 'accepted');
+            this.store.event(session.id, 'notice', { text: 'セッションがまだ小さいため、コンテキスト圧縮は不要でした。' });
+            if (!run.terminal) run.terminal = ['complete', 'コンテキスト圧縮は不要でした。'];
+          } else {
+            throw err;
+          }
+        }
         run.pi.end();
         return;
       }
@@ -288,6 +316,7 @@ export class Runtime {
     else throw new Problem(400, '入力形式が無効です。');
     clearTimeout(run.dialogClock);
     run.dialog = null;
+    this.switchPhase(run, run.activeTools.size ? 'tool' : 'llm', run.metrics?.activeTool ?? null);
     this.store.event(session.id, 'dialog_clear', { id: dialog.id });
     this.store.state(session.id, 'running', '入力を Pi に送信しています。', 1);
     queueMicrotask(async () => {
@@ -301,13 +330,32 @@ export class Runtime {
     return { target: session.id, delivery: 'sending' };
   }
 
+  switchPhase(run, nextPhase, activeTool = null) {
+    run.metrics ??= { phase: 'llm', phaseSince: Date.now(), startedAt: Date.now(), llmMs: 0, toolMs: 0, compactionMs: 0, waitingMs: 0, toolCount: 0, activeTool: null };
+    const m = run.metrics;
+    const now = Date.now();
+    const delta = Math.max(0, now - m.phaseSince);
+    if (m.phase === 'llm') m.llmMs += delta;
+    else if (m.phase === 'tool') m.toolMs += delta;
+    else if (m.phase === 'compaction') m.compactionMs += delta;
+    else if (m.phase === 'waiting') m.waitingMs += delta;
+    m.phase = nextPhase;
+    m.phaseSince = now;
+    m.activeTool = activeTool;
+  }
+
   record(run, message) {
     const id = run.session.id;
     if (this.runs.get(id) !== run) return;
     const { type } = message;
     if (run.workFinished) return;
     if (passiveEvents.has(type)) {
-      if (type === 'agent_start') run.error = null;
+      if (type === 'agent_start') {
+        run.error = null;
+        this.switchPhase(run, 'llm');
+      } else if (type === 'turn_start') {
+        this.switchPhase(run, 'llm');
+      }
       return;
     }
     if (type === 'message_update') {
@@ -331,6 +379,9 @@ export class Runtime {
         if (content.stopReason === 'error') {
           run.error = redact(content.errorMessage) || 'モデルによる処理が失敗しました。';
           this.store.event(id, 'model_error', { text: run.error });
+        } else if (content.stopReason === 'length' && !text) {
+          run.error = 'モデルの応答が出力上限（maxTokens）に達して途切れました。';
+          this.store.event(id, 'model_error', { text: run.error });
         } else if (content.stopReason !== 'aborted') run.error = null;
         void this.refreshStats(run);
       } else if (content?.role === 'user' && outputText(content.content)) {
@@ -343,9 +394,12 @@ export class Runtime {
       const tool = redact(message.toolName, 200);
       if (type === 'tool_execution_start') {
         run.activeTools.set(call, tool);
+        this.switchPhase(run, 'tool', tool);
+        run.metrics.toolCount++;
         this.store.event(id, 'tool', { call, tool, phase: 'start', args: redact(JSON.stringify(message.args), 10_000) });
       } else if (type === 'tool_execution_end') {
         run.activeTools.delete(call);
+        if (run.activeTools.size === 0) this.switchPhase(run, 'llm');
         const result = message.result;
         this.store.event(id, 'tool', { call, tool, phase: 'end', failed: Boolean(message.isError || result?.isError),
           exitCode: Number.isInteger(result?.structuredContent?.exit_code) ? result.structuredContent.exit_code : null,
@@ -378,6 +432,7 @@ export class Runtime {
           this.store.event(id, 'dialog_clear', { id: message.id });
           this.store.state(id, 'running', '入力要求の回答期限を過ぎました。', 1);
         }, timeout);
+        this.switchPhase(run, 'waiting', run.metrics?.activeTool ?? null);
         this.store.event(id, 'dialog', run.dialog);
         this.store.state(id, 'waiting', 'Pi が入力を待っています。', 1);
         void this.notify(run.session, 'waiting');
@@ -388,6 +443,8 @@ export class Runtime {
       }
       return;
     }
+    if (type === 'compaction_start') this.switchPhase(run, 'compaction');
+    else if (type === 'compaction_end') this.switchPhase(run, run.activeTools.size ? 'tool' : 'llm', run.metrics?.activeTool ?? null);
     if (type === 'agent_settled') {
       run.accepting = false;
       this.flush(run);
@@ -483,6 +540,22 @@ export class Runtime {
 
   finish(run, state, reason, unresolved = 0) {
     if (this.runs.get(run.session.id) !== run) return;
+    if (run.metrics) {
+      this.switchPhase(run, 'done');
+      this.lastMetrics.set(run.session.id, {
+        phase: 'done',
+        llmMs: run.metrics.llmMs,
+        toolMs: run.metrics.toolMs,
+        compactionMs: run.metrics.compactionMs,
+        toolCount: run.metrics.toolCount,
+        activeTool: null,
+      });
+      this.store.event(run.session.id, 'metrics', {
+        state, totalMs: Math.max(0, Date.now() - run.metrics.startedAt),
+        llmMs: run.metrics.llmMs, toolMs: run.metrics.toolMs, compactionMs: run.metrics.compactionMs,
+        waitingMs: run.metrics.waitingMs, toolCount: run.metrics.toolCount,
+      });
+    }
     this.runs.delete(run.session.id);
     this.store.transaction(() => {
       if (run.pi?.sessionExists?.() === false) this.store.run('UPDATE sessions SET pi_id=NULL WHERE id=?', run.session.id);

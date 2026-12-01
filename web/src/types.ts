@@ -92,6 +92,14 @@ export interface SessionStats {
   totalMessages?: number | null;
 }
 
+export interface SessionMetrics {
+  phase: 'llm' | 'tool' | 'idle' | 'done';
+  llmMs: number;
+  toolMs: number;
+  toolCount: number;
+  activeTool: string | null;
+}
+
 export interface SessionSummary {
   id: string;
   project: string;
@@ -109,6 +117,7 @@ export interface SessionSummary {
   pending: PendingDialog | null;
   canQueue: boolean;
   stats?: SessionStats | null;
+  metrics?: SessionMetrics | null;
   kind: SessionKind;
   pinned: boolean;
   webSearch: boolean;
@@ -162,7 +171,8 @@ export interface SessionEvent {
     | 'notice'
     | 'model_error'
     | 'dialog'
-    | 'dialog_clear';
+    | 'dialog_clear'
+    | 'metrics';
   body: Record<string, unknown>;
 }
 

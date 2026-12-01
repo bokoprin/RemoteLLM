@@ -2,14 +2,19 @@ import { useEffect, useState } from 'react';
 import { ChevronRight, ChevronDown, Terminal, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { SESSION_STATES } from '../api';
 import type { ActivityTurn, ToolStep } from '../timeline';
+import type { SessionMetrics } from '../types';
 import { MarkdownView } from './MarkdownView';
+
+function formatDurationSec(seconds: number): string {
+  const s = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(s / 3600);
+  const minutes = Math.floor(s / 60) % 60;
+  return [hours ? `${hours}時間` : '', minutes ? `${minutes}分` : '', `${s % 60}秒`].filter(Boolean).join('');
+}
 
 function formatElapsed(start: string | null, end: number): string {
   if (!start) return '';
-  const seconds = Math.max(0, Math.floor((end - Date.parse(start)) / 1000));
-  const hours = Math.floor(seconds / 3600);
-  const minutes = Math.floor(seconds / 60) % 60;
-  return [hours ? `${hours}時間` : '', minutes ? `${minutes}分` : '', `${seconds % 60}秒`].filter(Boolean).join('');
+  return formatDurationSec((end - Date.parse(start)) / 1000);
 }
 
 function currentToolLabel(tool: ToolStep): string {
@@ -46,9 +51,10 @@ function ToolDetails({ tool }: { tool: ToolStep }) {
   );
 }
 
-export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loadingEarlier }: {
+export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEarlier, loadingEarlier }: {
   group: ActivityTurn;
   streaming?: boolean;
+  metrics?: SessionMetrics | null;
   onNotice: (text: string) => void;
   onExpandEarlier?: () => void;
   loadingEarlier?: boolean;
@@ -69,6 +75,10 @@ export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loa
   const failed = tools.filter(tool => tool.failed).length;
   const hasError = Boolean(error || failed);
   const elapsed = formatElapsed(group.startedAt, group.active ? now : Date.parse(group.endedAt));
+  const breakdown =
+    metrics && (metrics.llmMs > 0 || metrics.toolMs > 0)
+      ? ` (推論 ${formatDurationSec(metrics.llmMs / 1000)} / ツール ${formatDurationSec(metrics.toolMs / 1000)})`
+      : '';
   let label = '作業ログ';
   if (group.active) {
     if (group.state === 'queued') label = '実行枠を待機中';
@@ -94,7 +104,7 @@ export function ActivityGroup({ group, streaming, onNotice, onExpandEarlier, loa
         {group.active && <Loader2 size={13} className="ag-spin" aria-hidden="true" />}
         {!group.active && group.state === 'complete' && <CheckCircle2 size={13} aria-hidden="true" />}
         <span className="ag-activity-label">{label}</span>
-        {elapsed && <span className="ag-activity-elapsed">{elapsed}</span>}
+        {elapsed && <span className="ag-activity-elapsed">{elapsed}{breakdown}</span>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
       {hasError && (

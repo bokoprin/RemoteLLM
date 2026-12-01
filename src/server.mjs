@@ -5,7 +5,7 @@ import { hostname } from 'node:os';
 import { extname, join } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { activeStates, hash, idPattern, Problem, stamp, token } from './store.mjs';
-import { listModels } from './pi.mjs';
+import { checkLease, listModels } from './pi.mjs';
 import { Runtime } from './runtime.mjs';
 import { canonical, createProjectDirectory, ensureDirectory, listProjectFiles, listProjectFolders, projectFolderName, readProjectFile, registerProject, remoteProjectDirectory, removeProject, review, safeDirectory, treeRoot } from './projects.mjs';
 import { Push } from './push.mjs';
@@ -341,10 +341,25 @@ export function createApp(config, store, options = {}) {
             return { target: id, delivery: 'accepted' };
           }));
       }
-      const match = path.match(/^\/api\/session\/([a-f0-9-]{36})\/(instruction|stop|answer|metadata|compact|delete)$/i);
+      const match = path.match(/^\/api\/session\/([a-f0-9-]{36})\/(instruction|stop|answer|metadata|compact|delete|recover)$/i);
       if (!match) throw new Problem(404, '操作が見つかりません。');
       const session = store.session(device, match[1]);
       const action = match[2];
+      if (action === 'recover') {
+        if (data.confirm !== true) throw new Problem(400, 'ロック解除の確認が必要です。');
+        if (activeStates.has(session.state)) throw new Problem(409, '実行中のセッションはロック解除できません。');
+        if (!session.unresolved) throw new Problem(409, 'このセッションはロックされていません。');
+        try {
+          await checkLease(config.pi, config.data, session.id);
+        } catch {
+          throw new Problem(409, 'WSL 側で Pi または子プロセスがまだ終了していません。');
+        }
+        return send(res, 200, store.request(device, data.request, 'session.recover', { session: session.id }, () => {
+          store.run('UPDATE sessions SET unresolved=0,updated=? WHERE id=?', stamp(), session.id);
+          store.event(session.id, 'notice', { text: '残存プロセスがないことを確認し、ロックを解除しました。' });
+          return { target: session.id, delivery: 'accepted' };
+        }));
+      }
       const models = action === 'metadata' ? await getModels() : null;
       const apply = () => {
         if (action === 'instruction') {

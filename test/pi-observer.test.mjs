@@ -63,6 +63,39 @@ test('Pi の操作を対応する呼び出し ID で記録し、出力や引数�
   assert.equal(events[9].aborted, true);
 });
 
+test('モデルの待ち時間・圧縮・Cargo の失敗シグナルを本文なしで記録する', async t => {
+  const { emit, log } = fixture(t);
+  const message = { message: { role: 'assistant', stopReason: 'stop', content: 'secret-body' } };
+  emit('agent_start');
+  emit('turn_start');
+  emit('message_start', { message: { role: 'assistant' } });
+  emit('message_end', message);
+  emit('session_before_compact');
+  emit('session_compact', { compactionEntry: { tokensBefore: 12000, summary: 'secret-summary-body' } });
+  emit('session_before_compact');
+  emit('session_compact_failed', { reason: 'threshold', aborted: true });
+  emit('turn_end');
+  emit('tool_execution_start', { toolName: 'bash', toolCallId: 'c', args: { command: 'cargo test' } });
+  emit('tool_execution_end', { toolName: 'bash', toolCallId: 'c', isError: false,
+    result: { content: [{ type: 'text', text: 'error[E0308]: x\ntest result: FAILED\nthread panicked at y' }] } });
+  await emit('agent_settled', { aborted: false });
+  const text = log();
+  assert.doesNotMatch(text, /secret-body|secret-summary-body/);
+  const events = text.trim().split('\n').map(line => JSON.parse(line));
+  assert.deepEqual(events.map(row => row.type), [
+    'run_start', 'turn_start', 'message_start', 'message_end', 'compaction_start', 'compaction_end',
+    'compaction_start', 'compaction_failed', 'turn_end', 'tool_start', 'tool_end', 'run_end',
+  ]);
+  assert.equal(events[3].role, 'assistant');
+  assert.equal(events[3].stopReason, 'stop');
+  assert.equal(events[5].tokensBefore, 12000);
+  assert.equal(events[5].summaryChars, 'secret-summary-body'.length);
+  assert.ok(events[5].elapsedMs >= 0);
+  assert.equal(events[7].reason, 'threshold');
+  assert.equal(events[7].aborted, true);
+  assert.deepEqual(events[10].signals, ['cargo_compile_error', 'cargo_test_failed', 'rust_panic']);
+});
+
 test('ログが書けない場合もツールの実行フックから例外を返さない', async t => {
   const { emit, directory } = fixture(t);
   mkdirSync(join(directory, 'observer', 'test.ndjson'), { recursive: true });

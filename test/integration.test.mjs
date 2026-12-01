@@ -21,7 +21,7 @@ export async function port() {
   return value;
 }
 
-const pi = { version: '1.6.0', mode: 'native', provider: 'local', model: 'test-model', baseUrl: 'http://127.0.0.1:10001/v1' };
+const pi = { version: '1.7.0', mode: 'native', provider: 'local', model: 'test-model', baseUrl: 'http://127.0.0.1:10001/v1' };
 const command = (data = {}) => ({ ...data, request: randomUUID() });
 
 async function eventually(what, check, limit = 5000) {
@@ -436,10 +436,26 @@ test('再起動は未確定の作業を再実行せず保存履歴を残す', as
   store.run('INSERT INTO projects(id,name,path,root) VALUES(?,?,?,?)', project, 'test', directory, directory);
   store.run("INSERT INTO sessions(id,project,title,state,updated) VALUES(?,?,?,'running',?)", session, project, 'test', new Date().toISOString());
   store.event(session, 'assistant', { text: '保存済み' });
-  const { runtime } = createApp(config, store, { launch: () => assert.fail('Pi を再起動してはいけない') });
+  const { runtime, server } = createApp(config, store, { launch: () => assert.fail('Pi を再起動してはいけない') });
   assert.equal(runtime.runs.size, 0);
   assert.deepEqual({ ...store.get('SELECT state,unresolved FROM sessions WHERE id=?', session) }, { state: 'interrupted', unresolved: 1 });
   assert.equal(store.events(session, null, 0).events[0].body.text, '保存済み');
+  await new Promise(resolve => server.listen(Number(new URL(config.localOrigin).port), '127.0.0.1', resolve));
+  t.after(() => server.close());
+  const { code } = store.issue('PC', { manage: true, control: true, projects: '*' });
+  const pairRes = await fetch(config.localOrigin + '/api/pair', {
+    method: 'POST',
+    headers: { Origin: config.localOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  const cookie = pairRes.headers.get('set-cookie').split(';')[0];
+  const recRes = await fetch(config.localOrigin + `/api/session/${session}/recover`, {
+    method: 'POST',
+    headers: { Origin: config.localOrigin, 'Content-Type': 'application/json', Cookie: cookie },
+    body: JSON.stringify({ request: randomUUID(), confirm: true }),
+  });
+  assert.equal(recRes.status, 200);
+  assert.equal(store.get('SELECT unresolved FROM sessions WHERE id=?', session).unresolved, 0);
 });
 
 test('自動タイトル要約・コンテキスト統計・圧縮が動作する', async t => {
@@ -456,11 +472,15 @@ test('自動タイトル要約・コンテキスト統計・圧縮が動作す�
   assert.equal((await pc(`/api/session/${sid}/instruction`, command({ text: '認証の仕組みを調べて', mode: 'start', run: null }))).code, 202);
   await eventually('Pi 起動', () => worker.agents.has(sid));
   const agent = worker.agents.get(sid);
+  agent.emit({ type: 'turn_start' });
+  agent.emit({ type: 'tool_execution_start', toolCallId: 'c1', toolName: 'bash', args: { command: 'echo ok' } });
+  agent.emit({ type: 'tool_execution_end', toolCallId: 'c1', toolName: 'bash', result: { content: [{ type: 'text', text: 'ok' }] } });
   agent.emit({ type: 'message_end', message: { role: 'assistant', content: [{ type: 'text', text: 'JWT を使っています。' }], stopReason: 'stop' } });
   agent.settle();
   await eventually('要約タイトルと統計が反映される', async () => {
     const s = (await pc(`/api/session/${sid}/history`)).data.session;
-    return s.state === 'complete' && s.title === 'ログイン機能の調査' && s.stats?.contextUsage?.tokens === 1200;
+    return s.state === 'complete' && s.title === 'ログイン機能の調査' &&
+      s.stats?.contextUsage?.tokens === 1200 && s.metrics?.toolCount === 1;
   });
   const compacted = await pc(`/api/session/${sid}/compact`, command({}));
   assert.equal(compacted.code, 202);

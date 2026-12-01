@@ -938,15 +938,39 @@ export function App() {
                 {liveActivity?.kind === 'activity' && (
                   <div className="ag-current-work" aria-label="現在の作業">
                     <ActivityGroup key={activeSession.run ?? liveActivity.key} group={liveActivity}
+                      metrics={activeSession.metrics}
                       streaming={timeline.some(item => item.kind === 'assistant' && item.streaming)} onNotice={showNotice}
                       onExpandEarlier={expandEarlier(liveActivity.key, liveActivity.startedAt)} loadingEarlier={loadingOlder} />
                   </div>
                 )}
                 {activeSession.unresolved && !activeBusy && (
                   <div className="ag-current-work ag-cleanup-status">
-                    {activeSession.cleanupPending
-                      ? '子プロセスの終了を待っています。確認後に次の指示を送れます。'
-                      : '残存プロセスの確認が済むまで再開できません。'}
+                    <span>
+                      {activeSession.cleanupPending
+                        ? '子プロセスの終了を待っています。確認後に次の指示を送れます。'
+                        : '残存プロセスの確認が済むまで再開できません。'}
+                    </span>
+                    {!activeSession.cleanupPending && home.control && (
+                      <button
+                        type="button"
+                        className="ag-btn-secondary ag-recover-btn"
+                        disabled={!connected || mutating}
+                        onClick={() => {
+                          if (!confirm('残存プロセスが無いことを確認してセッションのロックを解除しますか？')) return;
+                          void runAction(async () => {
+                            await mutate(
+                              `/api/session/${activeSession.id}/recover`,
+                              { confirm: true },
+                              () => showNotice('同じ要求はすでに受け付けられています。'),
+                              () => setConnected(false),
+                            );
+                            await refreshHome();
+                          });
+                        }}
+                      >
+                        ロック解除
+                      </button>
+                    )}
                   </div>
                 )}
                 {activeSession.pending && (

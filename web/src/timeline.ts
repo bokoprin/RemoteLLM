@@ -109,7 +109,7 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
       if (starts) run = newRun(event, true);
       continue;
     }
-    if (event.kind === 'dialog_clear') continue;
+    if (event.kind === 'dialog_clear' || event.kind === 'metrics') continue;
 
     run ??= newRun(event, startsWork(event));
     const { group, tools } = run;

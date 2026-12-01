@@ -8,3 +8,6 @@ manager.pid
 test-output/
 export/
 __pycache__/
+
+/dist/
+/.codex-attachments/

@@ -694,3 +694,9 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-gpu-dot.is-ok { background: var(--ag-ok); }
 .ag-gpu-dot.is-warn { background: var(--ag-warn); }
 .ag-gpu-dot.is-err { background: var(--ag-err); }
+
+/* Session recover bar */
+.ag-cleanup-status {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.6rem; flex-wrap: wrap;
+}
+.ag-recover-btn { padding: 0.28rem 0.7rem; font-size: 0.78rem; flex-shrink: 0; }

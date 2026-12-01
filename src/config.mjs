@@ -79,7 +79,7 @@ export function loadConfig(file) {
     if (pi.mode === 'native' && process.platform === 'win32' && !Array.isArray(pi.args)) {
       throw new Error('Windows の native モードでは Node 実行ファイルと CLI の args を指定してください。');
     }
-    config.pi = { ...pi, baseUrl: url(pi.baseUrl, ['http:', 'https:']).href, version: pi.version ?? '1.6.0' };
+    config.pi = { ...pi, baseUrl: url(pi.baseUrl, ['http:', 'https:']).href, version: pi.version ?? '1.7.0' };
     if (raw.gpu) config.gpu = parseGpu(raw.gpu, false);
   } else {
     config.gpu = parseGpu(raw.gpu, true);

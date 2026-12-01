@@ -24,6 +24,10 @@ const resultPatterns: [string, RegExp][] = [
   ['android_activity_error', /Error type 3|Activity class .* does not exist|unable to resolve Intent/i],
   ['android_activity_not_started', /Activity not started/i],
   ['android_fatal_exception', /\bFATAL EXCEPTION\b/],
+  ['cargo_compile_error', /\berror\[E\d+\]:|could not compile\b/],
+  ['cargo_test_failed', /\btest result: FAILED\b/],
+  ['rust_panic', /\bpanicked at\b/],
+  ['command_not_found', /:\s*command not found\b/i],
   ['timeout_reported', /\btimed out\b|\bStatus:\s*timeout\b/i],
   ['permission_denied', /Permission denied|Operation not permitted/i],
 ];
@@ -43,7 +47,7 @@ function describeTarget({ toolName, args }: ToolExecutionStartEvent) {
 
 export default function observer(pi: ExtensionAPI) {
   const key = randomBytes(32);
-  let run: { file: string; id: string; calls: Map<string, number> } | undefined;
+  let run: { file: string; id: string; calls: Map<string, number>; spans: Map<string, number> } | undefined;
   let writes = Promise.resolve();
   let warned = false;
 
@@ -74,13 +78,64 @@ export default function observer(pi: ExtensionAPI) {
     if (!session) return;
     const file = join(dirname(session), 'observer', basename(session, '.jsonl') + '.ndjson');
     if (!run || run.file !== file) {
-      run = { file, id: randomUUID(), calls: new Map() };
+      run = { file, id: randomUUID(), calls: new Map(), spans: new Map() };
       record(run, 'run_start');
     }
     return run;
   }
 
   pi.on('agent_start', (_event, ctx) => { begin(ctx); });
+
+  // Timing-only spans (never record message bodies): model turns, assistant/user messages and context compaction.
+  function span(name: string, startType: string, endType: string) {
+    pi.on(startType as any, (event: any, ctx: any) => {
+      const active = begin(ctx);
+      if (!active) return;
+      active.spans.set(name, performance.now());
+      record(active, `${name}_start`, name === 'message' ? { role: event?.message?.role ?? null } : {});
+    });
+    pi.on(endType as any, (event: any, ctx: any) => {
+      const active = begin(ctx);
+      if (!active) return;
+      const started = active.spans.get(name);
+      active.spans.delete(name);
+      record(active, `${name}_end`, {
+        elapsedMs: started === undefined ? null : Math.round(performance.now() - started),
+        ...(name === 'message' ? { role: event?.message?.role ?? null, stopReason: event?.message?.stopReason ?? null } : {}),
+      });
+    });
+  }
+  span('turn', 'turn_start', 'turn_end');
+  span('message', 'message_start', 'message_end');
+  pi.on('session_before_compact' as any, (_event: any, ctx: any) => {
+    const active = begin(ctx);
+    if (!active) return;
+    active.spans.set('compaction', performance.now());
+    record(active, 'compaction_start');
+  });
+  pi.on('session_compact' as any, (event: any, ctx: any) => {
+    const active = begin(ctx);
+    if (!active) return;
+    const started = active.spans.get('compaction');
+    active.spans.delete('compaction');
+    const entry = event?.compactionEntry;
+    record(active, 'compaction_end', {
+      elapsedMs: started === undefined ? null : Math.round(performance.now() - started),
+      tokensBefore: Number.isFinite(entry?.tokensBefore) ? entry.tokensBefore : null,
+      summaryChars: typeof entry?.summary === 'string' ? entry.summary.length : null,
+    });
+  });
+  pi.on('session_compact_failed' as any, (event: any, ctx: any) => {
+    const active = begin(ctx);
+    if (!active) return;
+    const started = active.spans.get('compaction');
+    active.spans.delete('compaction');
+    record(active, 'compaction_failed', {
+      reason: typeof event?.reason === 'string' ? event.reason : null,
+      aborted: Boolean(event?.aborted),
+      elapsedMs: started === undefined ? null : Math.round(performance.now() - started),
+    });
+  });
 
   pi.on('tool_execution_start', (event, ctx) => {
     const active = begin(ctx);

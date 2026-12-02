@@ -177,7 +177,7 @@ export class Runtime {
       if (run.mode === 'compact') {
         this.switchPhase(run, 'compaction');
         try {
-          const compacted = await run.pi.call('compact', { customInstructions: COMPACT_INSTRUCTIONS }, 120_000);
+          const compacted = await run.pi.call('compact', { customInstructions: COMPACT_INSTRUCTIONS }, 180_000);
           this.delivery(run, run.id, 'accepted');
           await this.refreshStats(run);
           const before = compacted?.tokensBefore ? `${Math.round(compacted.tokensBefore / 1000)}k` : '?';
@@ -197,7 +197,7 @@ export class Runtime {
         return;
       }
       const promptArgs = run.images?.length ? { message: run.text, images: run.images } : { message: run.text };
-      const response = await run.pi.call('prompt', promptArgs, 30_000);
+      const response = await run.pi.call('prompt', promptArgs, 180_000);
       this.delivery(run, run.id, response.disposition ?? 'accepted');
       if (!run.stop && !run.terminal && response.disposition !== 'handled') run.accepting = true;
       if (response.disposition === 'handled' && !run.terminal) {

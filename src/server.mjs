@@ -327,7 +327,7 @@ export function createApp(config, store, options = {}) {
         }
         const autoTitle = data.autoTitle === true ? 1 : 0;
         const pinned = data.pinned === true ? 1 : 0;
-        const webSearch = data.webSearch === true ? 1 : 0;
+        const webSearch = data.webSearch === false ? 0 : 1;
         const systemPrompt = typeof data.systemPrompt === 'string' && data.systemPrompt.length <= 4000 && !data.systemPrompt.includes('\0')
           ? data.systemPrompt.trim()
           : '';

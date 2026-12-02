@@ -108,7 +108,7 @@ export function App() {
   const [welcomeDraft, setWelcomeDraft] = useState('');
   const [images, setImages] = useState<ImageAttachment[]>([]);
   const [selectedModel, setSelectedModel] = useState<{ provider: string; id: string } | null>(null);
-  const [welcomeWebSearch, setWelcomeWebSearch] = useState(false);
+  const [welcomeWebSearch, setWelcomeWebSearch] = useState(true);
   const [welcomeSystemPrompt, setWelcomeSystemPrompt] = useState('');
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>('start');
   const [mutating, setMutating] = useState(false);

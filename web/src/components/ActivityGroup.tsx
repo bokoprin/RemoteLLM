@@ -72,8 +72,11 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
   const recent = group.steps.slice().reverse();
   const running = recent.find(step => step.kind === 'tool' && (step.phase === 'start' || step.phase === 'update'));
   const error = recent.find(step => step.kind === 'log' && step.error);
+  const latestProgress = recent.find(step => step.kind === 'progress');
   const failed = tools.filter(tool => tool.failed).length;
-  const hasError = Boolean(error || failed);
+  const isComplete = !group.active && group.state === 'complete';
+  const isTerminalError = Boolean(error) || (!group.active && ['failed', 'interrupted', 'stopped'].includes(group.state ?? ''));
+  const showError = isTerminalError || (group.active && failed > 0);
   const elapsed = formatElapsed(group.startedAt, group.active ? now : Date.parse(group.endedAt));
   const breakdown =
     metrics && (metrics.llmMs > 0 || metrics.toolMs > 0)
@@ -96,20 +99,29 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
 
   return (
     <section className="ag-activity">
-      <button type="button" className={`ag-activity-toggle${hasError ? ' is-error' : ''}`}
+      <button type="button" className={`ag-activity-toggle${isComplete ? ' is-complete' : showError ? ' is-error' : ''}`}
         onClick={() => {
           if (!open) onExpandEarlier?.();
           setOpen(!open);
         }} aria-expanded={open}>
         {group.active && <Loader2 size={13} className="ag-spin" aria-hidden="true" />}
-        {!group.active && group.state === 'complete' && <CheckCircle2 size={13} aria-hidden="true" />}
+        {isComplete && <CheckCircle2 size={13} aria-hidden="true" />}
         <span className="ag-activity-label">{label}</span>
         {elapsed && <span className="ag-activity-elapsed">{elapsed}{breakdown}</span>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
-      {hasError && (
+      {showError && (
         <div className="ag-activity-error">
           {error?.kind === 'log' ? error.text : `失敗したツール ${failed}件`}
+        </div>
+      )}
+      {isComplete && failed > 0 && !error && (
+        <div className="ag-activity-note">途中のツール失敗 {failed}件</div>
+      )}
+      {group.active && !open && latestProgress?.kind === 'progress' && (
+        <div className="ag-activity-live-progress">
+          <span className="ag-activity-time">{new Date(latestProgress.time).toLocaleTimeString()}</span>
+          <MarkdownView text={latestProgress.text} onNotice={onNotice} />
         </div>
       )}
       {open && (

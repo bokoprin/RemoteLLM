@@ -73,7 +73,7 @@ test('モデルの待ち時間・圧縮・Cargo の失敗シグナルを本文�
   emit('session_before_compact');
   emit('session_compact', { compactionEntry: { tokensBefore: 12000, summary: 'secret-summary-body' } });
   emit('session_before_compact');
-  emit('session_compact_failed', { reason: 'threshold', aborted: true });
+  emit('session_compact_failed', { reason: 'threshold', aborted: true, errorMessage: 'summary limit exceeded' });
   emit('turn_end');
   emit('tool_execution_start', { toolName: 'bash', toolCallId: 'c', args: { command: 'cargo test' } });
   emit('tool_execution_end', { toolName: 'bash', toolCallId: 'c', isError: false,
@@ -93,6 +93,7 @@ test('モデルの待ち時間・圧縮・Cargo の失敗シグナルを本文�
   assert.ok(events[5].elapsedMs >= 0);
   assert.equal(events[7].reason, 'threshold');
   assert.equal(events[7].aborted, true);
+  assert.equal(events[7].errorMessage, 'summary limit exceeded');
   assert.deepEqual(events[10].signals, ['cargo_compile_error', 'cargo_test_failed', 'rust_panic']);
 });
 

@@ -133,6 +133,7 @@ export default function observer(pi: ExtensionAPI) {
     record(active, 'compaction_failed', {
       reason: typeof event?.reason === 'string' ? event.reason : null,
       aborted: Boolean(event?.aborted),
+      errorMessage: typeof event?.errorMessage === 'string' ? event.errorMessage.slice(0, 200) : null,
       elapsedMs: started === undefined ? null : Math.round(performance.now() - started),
     });
   });

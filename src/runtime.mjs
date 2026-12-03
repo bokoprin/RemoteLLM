@@ -462,9 +462,12 @@ export class Runtime {
       }
       return;
     }
-    this.store.event(id, 'notice', {
-      text: type === 'remote_diagnostic' ? `Pi の診断を検出しました（${message.source}）。` : `Pi イベント: ${redact(type, 120)}`,
-    });
+    const diagnosticText = type === 'remote_diagnostic' && message.source === 'stderr' && typeof message.detail === 'string' && /Wsl\/Service\/|E_UNEXPECTED/i.test(message.detail)
+      ? `WSL サービスが異常状態です（wsl --shutdown で再起動してください）: ${redact(message.detail, 200)}`
+      : type === 'remote_diagnostic'
+        ? `Pi の診断を検出しました（${message.source}）。`
+        : `Pi イベント: ${redact(type, 120)}`;
+    this.store.event(id, 'notice', { text: diagnosticText });
   }
 
   async refreshStats(run) {

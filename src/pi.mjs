@@ -36,8 +36,10 @@ export function keepWslAlive(config) {
   let stopped = false;
   let child = null;
   let timer = null;
+  let delayMs = 3000;
   const start = () => {
     if (stopped) return;
+    const startedAt = Date.now();
     child = spawn('wsl.exe', [...wslPrefix(config), '--exec', '/bin/sleep', 'infinity'], {
       windowsHide: true, stdio: 'ignore',
     });
@@ -45,10 +47,10 @@ export function keepWslAlive(config) {
     child.on('error', () => {});
     child.on('exit', () => {
       child = null;
-      if (!stopped) {
-        timer = setTimeout(start, 3000);
-        timer.unref();
-      }
+      if (stopped) return;
+      delayMs = Date.now() - startedAt < 10_000 ? Math.min(delayMs * 2, 60_000) : 3000;
+      timer = setTimeout(start, delayMs);
+      timer.unref();
     });
   };
   start();
@@ -198,10 +200,11 @@ class PiConnection {
         skipping = false;
       }
     });
-    child.stderr.on('data', () => {
+    child.stderr.on('data', chunk => {
       if (diagnostic) return;
       diagnostic = true;
-      handlers.record({ type: 'remote_diagnostic', source: 'stderr' });
+      const detail = Buffer.from(chunk).toString('utf8').replace(/\0/g, '').trim().slice(0, 300);
+      handlers.record({ type: 'remote_diagnostic', source: 'stderr', detail });
     });
     child.stdin.on('error', () => {});
     child.on('error', () => handlers.record({ type: 'remote_diagnostic', source: 'spawn' }));

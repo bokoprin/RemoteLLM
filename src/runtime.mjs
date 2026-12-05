@@ -52,18 +52,23 @@ export class Runtime {
     if (session.stats) {
       try { stats = JSON.parse(session.stats); } catch { stats = null; }
     }
-    let metrics = this.lastMetrics.get(session.id) ?? null;
-    if (run?.metrics) {
-      const m = run.metrics;
-      const now = Date.now();
-      const delta = Math.max(0, now - m.phaseSince);
+    const active = activeStates.has(session.state);
+    const entry = run ?? (session.state === 'queued'
+      ? this.waiting.find(item => item.session.id === session.id && item.session.run === session.run)
+      : null);
+    let metrics = active ? null : this.lastMetrics.get(session.id) ?? null;
+    if (active && entry && entry.session.run === session.run) {
+      const m = run?.metrics;
+      const now = performance.now();
+      const delta = m ? Math.max(0, now - m.phaseSince) : 0;
       metrics = {
-        phase: m.phase,
-        llmMs: m.llmMs + (m.phase === 'llm' ? delta : 0),
-        toolMs: m.toolMs + (m.phase === 'tool' ? delta : 0),
-        compactionMs: m.compactionMs + (m.phase === 'compaction' ? delta : 0),
-        toolCount: m.toolCount,
-        activeTool: m.activeTool,
+        phase: m?.phase ?? 'idle',
+        elapsedMs: Math.max(0, now - entry.queuedAt),
+        llmMs: (m?.llmMs ?? 0) + (m?.phase === 'llm' ? delta : 0),
+        toolMs: (m?.toolMs ?? 0) + (m?.phase === 'tool' ? delta : 0),
+        compactionMs: (m?.compactionMs ?? 0) + (m?.phase === 'compaction' ? delta : 0),
+        toolCount: m?.toolCount ?? 0,
+        activeTool: m?.activeTool ?? null,
       };
     }
     return {
@@ -86,10 +91,11 @@ export class Runtime {
     if (activeStates.has(session.state) || session.unresolved || session.archived || !session.pi_id) {
       throw new Problem(409, 'このセッションではコンテキスト圧縮を実行できません。');
     }
+    const queuedAt = performance.now();
     const run = randomUUID();
     this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
     this.store.state(session.id, 'queued', 'コンテキスト圧縮の実行枠を待っています。');
-    this.waiting.push({ session: { ...session, run }, id, text: '', images: [], mode: 'compact' });
+    this.waiting.push({ session: { ...session, run }, queuedAt, id, text: '', images: [], mode: 'compact' });
     setImmediate(() => this.drain());
     return { target: session.id, run, delivery: 'queued' };
   }
@@ -99,6 +105,7 @@ export class Runtime {
     if (activeStates.has(session.state) || session.unresolved || session.archived) {
       throw new Problem(409, 'このセッションでは新しい実行を開始できません。');
     }
+    const queuedAt = performance.now();
     const run = randomUUID();
     this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
     this.store.event(session.id, 'instruction', {
@@ -108,7 +115,7 @@ export class Runtime {
       ...(images.length ? { images: images.map(img => ({ mimeType: img.mimeType })) } : {}),
     });
     this.store.state(session.id, 'queued', '実行枠または作業フォルダの空きを待っています。');
-    this.waiting.push({ session: { ...session, run }, id, text, images });
+    this.waiting.push({ session: { ...session, run }, queuedAt, id, text, images });
     setImmediate(() => this.drain());
     return { target: session.id, run, delivery: 'queued' };
   }
@@ -331,9 +338,9 @@ export class Runtime {
   }
 
   switchPhase(run, nextPhase, activeTool = null) {
-    run.metrics ??= { phase: 'llm', phaseSince: Date.now(), startedAt: Date.now(), llmMs: 0, toolMs: 0, compactionMs: 0, waitingMs: 0, toolCount: 0, activeTool: null };
+    const now = performance.now();
+    run.metrics ??= { phase: 'llm', phaseSince: now, startedAt: now, llmMs: 0, toolMs: 0, compactionMs: 0, waitingMs: 0, toolCount: 0, activeTool: null };
     const m = run.metrics;
-    const now = Date.now();
     const delta = Math.max(0, now - m.phaseSince);
     if (m.phase === 'llm') m.llmMs += delta;
     else if (m.phase === 'tool') m.toolMs += delta;
@@ -554,7 +561,7 @@ export class Runtime {
         activeTool: null,
       });
       this.store.event(run.session.id, 'metrics', {
-        state, totalMs: Math.max(0, Date.now() - run.metrics.startedAt),
+        state, totalMs: Math.max(0, performance.now() - run.metrics.startedAt),
         llmMs: run.metrics.llmMs, toolMs: run.metrics.toolMs, compactionMs: run.metrics.compactionMs,
         waitingMs: run.metrics.waitingMs, toolCount: run.metrics.toolCount,
       });

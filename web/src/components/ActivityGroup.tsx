@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { ChevronRight, ChevronDown, Terminal, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { SESSION_STATES } from '../api';
 import type { ActivityTurn, ToolStep } from '../timeline';
 import type { SessionMetrics } from '../types';
 import { MarkdownView } from './MarkdownView';
+import { activityTiming } from '../activityTiming';
 
 function formatDurationSec(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -60,13 +61,14 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
   loadingEarlier?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [now, setNow] = useState(() => Date.now());
+  const [now, setNow] = useState(() => performance.now());
+  const receivedAt = useMemo(() => performance.now(), [group.key, metrics]);
   useEffect(() => {
     if (!group.active) return;
-    setNow(Date.now());
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    setNow(performance.now());
+    const timer = window.setInterval(() => setNow(performance.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [group.active]);
+  }, [group.active, group.key]);
 
   const tools = group.steps.filter(step => step.kind === 'tool');
   const recent = group.steps.slice().reverse();
@@ -76,10 +78,13 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
   const isComplete = !group.active && group.state === 'complete';
   const isTerminalError = Boolean(error) || (!group.active && ['failed', 'interrupted', 'stopped'].includes(group.state ?? ''));
   const showError = isTerminalError || (group.active && failed > 0);
-  const elapsed = formatElapsed(group.startedAt, group.active ? now : Date.parse(group.endedAt));
+  const liveTiming = group.active && metrics ? activityTiming(metrics, now - receivedAt, group.state) : null;
+  const elapsed = liveTiming?.elapsedMs !== undefined
+    ? formatDurationSec(liveTiming.elapsedMs / 1000)
+    : formatElapsed(group.startedAt, Date.parse(group.endedAt));
   const breakdown =
-    metrics && (metrics.llmMs > 0 || metrics.toolMs > 0)
-      ? ` (推論 ${formatDurationSec(metrics.llmMs / 1000)} / ツール ${formatDurationSec(metrics.toolMs / 1000)})`
+    liveTiming && (liveTiming.llmMs > 0 || liveTiming.toolMs > 0)
+      ? ` (推論 ${formatDurationSec(liveTiming.llmMs / 1000)} / ツール ${formatDurationSec(liveTiming.toolMs / 1000)})`
       : '';
   let label = '作業ログ';
   if (group.active) {

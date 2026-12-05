@@ -57,15 +57,16 @@ function eventLine(event: SessionEvent): { text: string; error: boolean } | null
   }
 }
 
-function newRun(event: SessionEvent, hasStart: boolean) {
+function newRun(event: SessionEvent, hasStart: boolean, firstItem: number) {
   return {
     group: {
       kind: 'activity' as const, key: `run-${event.seq}`, startedAt: hasStart ? event.time : null,
       endedAt: event.time, state: null as SessionState | null, active: false, steps: [] as Detail[],
     },
     tools: new Map<string, ToolStep>(),
+    firstItem,
+    reply: null as AssistantItem | null,
     exitedAt: null as string | null,
-    response: null as { seq: number; time: string; text: string } | null,
     stream: '',
     streamTime: '',
   };
@@ -82,13 +83,19 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
 
   function flush(activeState: SessionState | null = null) {
     if (!run) return;
-    const { group, response, stream, streamTime } = run;
+    const { group, stream, streamTime, firstItem, reply } = run;
     group.active = activeState !== null && BUSY_STATES.has(activeState) && (!group.state || BUSY_STATES.has(group.state));
     if (group.active) group.state = activeState;
+    const finalReply = group.state === 'complete' ? reply : null;
+    if (finalReply) {
+      const remaining = items.slice(firstItem).filter(item => item.kind !== 'assistant');
+      items.splice(firstItem, items.length - firstItem, ...remaining);
+      group.steps = group.steps.filter(step => step.kind !== 'progress' || finalReply.key !== `a-${step.seq}`);
+    }
     group.steps.sort((a, b) => a.seq - b.seq);
     if (group.active) items.push(group);
-    if (response) items.push({ kind: 'assistant', key: `a-${response.seq}`, text: response.text, time: response.time });
     if (!group.active && group.steps.length) items.push(group);
+    if (finalReply) items.push(finalReply);
     if (stream && group.active) {
       items.push({ kind: 'assistant', key: `${group.key}-stream`, text: stream, time: streamTime, streaming: true });
     }
@@ -106,12 +113,13 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
         kind: 'user', key: `u-${event.seq}`, text: String(b.text ?? ''), time: event.time,
         imageCount: Array.isArray(b.images) ? b.images.length : 0,
       });
-      if (starts) run = newRun(event, true);
+      if (starts) run = newRun(event, true, items.length);
+      else if (run) run.reply = null;
       continue;
     }
     if (event.kind === 'dialog_clear' || event.kind === 'metrics') continue;
 
-    run ??= newRun(event, startsWork(event));
+    run ??= newRun(event, startsWork(event), items.length);
     const { group, tools } = run;
     if (event.kind === 'notice' && b.text === 'Pi が終了し、WSL 内の子プロセスを確認しています。') {
       run.exitedAt ??= event.time;
@@ -128,17 +136,22 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
       continue;
     }
 
-    if (run.response && (event.kind === 'assistant' || (event.kind === 'tool' && b.phase === 'start'))) {
-      group.steps.push({ kind: 'progress', ...run.response });
-      run.response = null;
-    }
-    if (event.kind === 'assistant' || event.kind === 'stream_end') {
+    if (event.kind === 'assistant') {
       run.stream = '';
-      if (event.kind === 'assistant') run.response = { seq: event.seq, time: event.time, text: String(b.text ?? '') };
+      const msg = { seq: event.seq, time: event.time, text: String(b.text ?? '') };
+      if (!msg.text.trim()) continue;
+      group.steps.push({ kind: 'progress', ...msg });
+      run.reply = { kind: 'assistant', key: `a-${event.seq}`, text: msg.text, time: msg.time };
+      items.push(run.reply);
+      continue;
+    }
+    if (event.kind === 'stream_end') {
+      run.stream = '';
       continue;
     }
 
     if (event.kind === 'tool') {
+      if (b.phase === 'start' || b.phase === 'end') run.reply = null;
       const call = String(b.call ?? event.seq);
       let tool = tools.get(call);
       if (!tool) {

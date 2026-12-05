@@ -72,7 +72,6 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
   const recent = group.steps.slice().reverse();
   const running = recent.find(step => step.kind === 'tool' && (step.phase === 'start' || step.phase === 'update'));
   const error = recent.find(step => step.kind === 'log' && step.error);
-  const latestProgress = recent.find(step => step.kind === 'progress');
   const failed = tools.filter(tool => tool.failed).length;
   const isComplete = !group.active && group.state === 'complete';
   const isTerminalError = Boolean(error) || (!group.active && ['failed', 'interrupted', 'stopped'].includes(group.state ?? ''));
@@ -117,12 +116,6 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
       )}
       {isComplete && failed > 0 && !error && (
         <div className="ag-activity-note">途中のツール失敗 {failed}件</div>
-      )}
-      {group.active && !open && latestProgress?.kind === 'progress' && (
-        <div className="ag-activity-live-progress">
-          <span className="ag-activity-time">{new Date(latestProgress.time).toLocaleTimeString()}</span>
-          <MarkdownView text={latestProgress.text} onNotice={onNotice} />
-        </div>
       )}
       {open && (
         <div className="ag-activity-body">

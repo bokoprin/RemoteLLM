@@ -9,16 +9,22 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const supervisor = fileURLToPath(new URL('../scripts/pi-supervisor.py', import.meta.url));
 const observer = fileURLToPath(new URL('../scripts/pi-observer.ts', import.meta.url));
+const wslPathCache = new Map();
 
 function wslPrefix(config) {
   return config.distribution ? ['--distribution', config.distribution] : [];
 }
 
 export async function wslPath(config, path) {
+  const key = `${config.distribution ?? ''}\0${path}`;
+  const cached = wslPathCache.get(key);
+  if (cached) return cached;
   const { stdout } = await exec('wsl.exe', [...wslPrefix(config), '--exec', '/usr/bin/wslpath', '-a', '-u', path],
     { windowsHide: true, timeout: 10_000 });
   const value = stdout.trim();
   if (!value.startsWith('/')) throw new Error('WSL のパスに変換できません。');
+  if (wslPathCache.size > 256) wslPathCache.clear();
+  wslPathCache.set(key, value);
   return value;
 }
 
@@ -149,11 +155,12 @@ export async function launchPi(config, data, session, handlers) {
   const cwd = isChat ? join(data, 'chat-cwd') : session.path;
   if (isChat) mkdirSync(cwd, { recursive: true, mode: 0o700 });
   const wsl = config.mode === 'wsl';
-  const base = wsl ? await wslPath(config, directory) : directory;
+  const [base, observerExtension, supervisorPath] = wsl
+    ? await Promise.all([wslPath(config, directory), wslPath(config, observer), wslPath(config, supervisor)])
+    : [directory, observer, supervisor];
   const sessionFile = wsl ? `${base}/${session.id}.jsonl` : join(base, `${session.id}.jsonl`);
   const provider = session.provider || config.provider;
   const model = session.model || config.model;
-  const observerExtension = wsl ? await wslPath(config, observer) : observer;
   const args = [
     ...(config.args ?? []), '--mode', 'rpc', '--session', sessionFile,
     '--provider', provider, '--model', model,
@@ -165,13 +172,15 @@ export async function launchPi(config, data, session, handlers) {
   ];
   const child = wsl
     ? spawn('wsl.exe', [...wslPrefix(config), '--cd', cwd, '--exec', '/usr/bin/python3',
-      await wslPath(config, supervisor), `${base}/${session.id}.lease`, config.executable, ...args],
+      supervisorPath, `${base}/${session.id}.lease`, config.executable, ...args],
     { windowsHide: true, stdio: 'pipe' })
     : spawn(config.executable, args, { cwd, windowsHide: true, stdio: 'pipe' });
   const connection = new PiConnection(child, handlers, sessionFile, wsl);
   connection.sessionExists = () => existsSync(join(directory, `${session.id}.jsonl`));
   return connection;
 }
+
+const MAX_LINE_LENGTH = 8_000_000;
 
 class PiConnection {
   constructor(child, handlers, sessionFile, supervised) {
@@ -186,18 +195,23 @@ class PiConnection {
     let diagnostic = false;
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', chunk => {
-      const pieces = chunk.split('\n');
-      for (let i = 0; i < pieces.length; i++) {
-        if (!skipping) line += pieces[i];
-        if (line.length > 8_000_000) {
-          skipping = true;
-          line = '';
-          handlers.record({ type: 'remote_diagnostic', source: 'oversize' });
+      let start = 0;
+      while (start <= chunk.length) {
+        const nl = chunk.indexOf('\n', start);
+        const piece = nl === -1 ? chunk.slice(start) : chunk.slice(start, nl);
+        if (!skipping) {
+          line = line ? line + piece : piece;
+          if (line.length > MAX_LINE_LENGTH) {
+            skipping = true;
+            line = '';
+            handlers.record({ type: 'remote_diagnostic', source: 'oversize' });
+          }
         }
-        if (i === pieces.length - 1) break;
+        if (nl === -1) break;
         if (!skipping && line.trim()) this.read(line, handlers);
         line = '';
         skipping = false;
+        start = nl + 1;
       }
     });
     child.stderr.on('data', chunk => {

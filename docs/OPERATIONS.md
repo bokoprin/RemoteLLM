@@ -44,6 +44,15 @@ Register-ScheduledTask -TaskName 'RemoteLLM' -Action $remoteLlmAction -Trigger $
 
 `Start-ScheduledTask -TaskName 'RemoteLLM'` で手動開始できる。停止には CLI の `stop` を使う。自動起動を外すにはタスクを無効にする。この構成の開発側は Windows ログオン、WSL と GPU SSH 転送の稼働を前提とする。
 
+## 宅内 LAN からの接続（Tailscale なし）
+
+同じ宅内 LAN に接続しているスマートフォンや他の端末から Tailscale を使わずに直接接続する場合は、`config.local.json` に `"lanAccess": true` を設定します。
+
+1. `config.local.json` に `"lanAccess": true` を追加して RemoteLLM を再起動します。待受アドレスが `0.0.0.0:43120` になり、RFC 1918 プライベート IPv4（`10.x.x.x` / `172.16-31.x.x` / `192.168.x.x`）および `<ホスト名>.local` からの接続が許可されます。
+2. Windows ファイアウォールで TCP ポート `43120`（プライベートネットワーク）の受信を許可します。
+3. スマートフォンのブラウザで `http://<PCのIPアドレス>:43120` または `http://<PCのホスト名>.local:43120` を開き、ローカルの端末発行または CLI（`remotellm device-issue "スマートフォン" control '*'`）で発行した登録コードを入力します（セキュリティ上、LAN 経由では `admin` 端末の登録はできません）。
+4. 宅内 LAN 接続は HTTP のため、Web Push 通知には対応していません（Web Push を使う場合は引き続き Tailscale の HTTPS 経路を利用します）。
+
 ## スマートフォンと Tailscale
 
 1. Windows、スマホ、GPU サーバー、WoL 中継機を同じ tailnet に参加させる。Tailnet の HTTPS と MagicDNS を設定する。Windows のネットワークを切り替えてもアプリを使うには、ノート PC を起動し、Windows ログオンと WSL の実行を維持する。

@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { memo, useRef } from 'react';
 import { ArrowUp, Cpu, Globe, ImagePlus, Plus, Sparkles, Square, X } from 'lucide-react';
 import { DISPATCH_TIMING } from '../api';
 import type { DispatchMode, ImageAttachment, ModelOption, SessionStats } from '../types';
@@ -34,7 +34,7 @@ interface ComposerProps {
   textareaRef?: React.RefObject<HTMLTextAreaElement | null>;
 }
 
-export function Composer({
+export const Composer = memo(function Composer({
   value,
   onChange,
   images,
@@ -72,10 +72,9 @@ export function Composer({
   const currentModel = models.find(m => m.provider === selectedProvider && m.id === selectedModelId);
   const supportsImage = currentModel?.supportsImage ?? true;
   const canSend = !disabled && (Boolean(value.trim()) || images.length > 0);
-  const enterInsertsNewline = window.matchMedia('(pointer: coarse)').matches;
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if (!enterInsertsNewline && e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
       e.preventDefault();
       if (canSend) onSubmit();
     }
@@ -126,7 +125,6 @@ export function Composer({
         ref={textareaRef}
         rows={2}
         maxLength={32_000}
-        enterKeyHint={enterInsertsNewline ? 'enter' : 'send'}
         value={value}
         onChange={e => onChange(e.target.value)}
         onKeyDown={handleKeyDown}
@@ -281,7 +279,7 @@ export function Composer({
             type="submit"
             className="ag-send-btn"
             disabled={!canSend}
-            title={enterInsertsNewline ? '送信' : '送信 (Enter)'}
+            title="送信 (Enter)"
             aria-label="送信"
           >
             <ArrowUp size={16} />
@@ -290,4 +288,4 @@ export function Composer({
       </div>
     </form>
   );
-}
+});

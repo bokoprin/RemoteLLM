@@ -1,5 +1,4 @@
-import React, { useState } from 'react';
-import { lexer, type Token, type Tokens } from 'marked';
+import React, { memo, useMemo, useState } from 'react';
 import { Check, Copy } from 'lucide-react';
 
 interface MarkdownViewProps {
@@ -7,7 +6,15 @@ interface MarkdownViewProps {
   onNotice?: (msg: string) => void;
 }
 
-function CodeBlock({ lang, code, onNotice }: { lang: string; code: string; onNotice?: (msg: string) => void }) {
+const CodeBlock = memo(function CodeBlock({
+  lang,
+  code,
+  onNotice,
+}: {
+  lang: string;
+  code: string;
+  onNotice?: (msg: string) => void;
+}) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
@@ -33,94 +40,192 @@ function CodeBlock({ lang, code, onNotice }: { lang: string; code: string; onNot
       </pre>
     </div>
   );
+});
+
+const INLINE_RE = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|_[^_\n]+_|\[([^\]]+)\]\([^)]+\))/g;
+
+function renderInline(text: string, prefix: string): React.ReactNode[] {
+  const out: React.ReactNode[] = [];
+  let last = 0;
+  let idx = 0;
+  // Each recursive render needs an independent match cursor.
+  for (const m of text.matchAll(INLINE_RE)) {
+    if (m.index > last) out.push(text.slice(last, m.index));
+    const tok = m[0];
+    const key = `${prefix}-i${idx++}`;
+    if (tok.startsWith('`')) {
+      out.push(<code key={key}>{tok.slice(1, -1)}</code>);
+    } else if (tok.startsWith('**') || tok.startsWith('__')) {
+      out.push(<strong key={key}>{renderInline(tok.slice(2, -2), key)}</strong>);
+    } else if (tok.startsWith('~~')) {
+      out.push(<s key={key}>{renderInline(tok.slice(2, -2), key)}</s>);
+    } else if (tok.startsWith('*') || tok.startsWith('_')) {
+      out.push(<em key={key}>{renderInline(tok.slice(1, -1), key)}</em>);
+    } else if (tok.startsWith('[')) {
+      out.push(
+        <span key={key} className="ag-link-text">
+          {renderInline(m[2] ?? '', key)}
+        </span>,
+      );
+    }
+    last = m.index + tok.length;
+  }
+  if (last < text.length) out.push(text.slice(last));
+  return out;
 }
 
-function renderTokens(tokens: Token[] | undefined, prefix: string, onNotice?: (msg: string) => void): React.ReactNode {
-  if (!tokens?.length) return null;
-  return tokens.map((token, idx) => {
-    const key = `${prefix}-${idx}`;
-    switch (token.type) {
-      case 'paragraph':
-        return <p key={key}>{renderTokens(token.tokens, key, onNotice)}</p>;
-      case 'strong':
-        return <strong key={key}>{renderTokens(token.tokens, key, onNotice)}</strong>;
-      case 'em':
-        return <em key={key}>{renderTokens(token.tokens, key, onNotice)}</em>;
-      case 'del':
-        return <s key={key}>{renderTokens(token.tokens, key, onNotice)}</s>;
-      case 'blockquote':
-        return <blockquote key={key}>{renderTokens(token.tokens, key, onNotice)}</blockquote>;
-      case 'codespan':
-        return <code key={key}>{token.text}</code>;
-      case 'br':
-        return <br key={key} />;
-      case 'hr':
-        return <hr key={key} />;
-      case 'heading': {
-        const level = Math.min(6, Math.max(1, token.depth + 1));
-        const Tag = `h${level}` as 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
-        return <Tag key={key}>{renderTokens(token.tokens, key, onNotice)}</Tag>;
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, '')
+    .replace(/\|$/, '')
+    .split('|')
+    .map(c => c.trim());
+}
+
+const TABLE_SEP_RE = /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/;
+
+function parseBlocks(text: string, onNotice?: (msg: string) => void): React.ReactNode[] {
+  const lines = text.replace(/\r\n?/g, '\n').split('\n');
+  const nodes: React.ReactNode[] = [];
+  let i = 0;
+  let k = 0;
+
+  while (i < lines.length) {
+    const line = lines[i];
+    if (!line.trim()) {
+      i++;
+      continue;
+    }
+
+    const fence = line.match(/^(`{3,}|~{3,})\s*([^\s`~]*)/);
+    if (fence) {
+      const marker = fence[1][0];
+      const len = fence[1].length;
+      const lang = fence[2] ?? '';
+      const codeLines: string[] = [];
+      i++;
+      while (i < lines.length && !new RegExp(`^${marker}{${len},}\\s*$`).test(lines[i])) {
+        codeLines.push(lines[i++]);
       }
-      case 'code':
-        return <CodeBlock key={key} lang={token.lang ?? ''} code={token.text} onNotice={onNotice} />;
-      case 'list': {
-        const listToken = token as Tokens.List;
-        const ListTag = listToken.ordered ? 'ol' : 'ul';
-        return (
-          <ListTag key={key} start={listToken.ordered && typeof listToken.start === 'number' ? listToken.start : undefined}>
-            {listToken.items.map((item, i) => (
-              <li key={`${key}-li-${i}`}>{renderTokens(item.tokens, `${key}-li-${i}`, onNotice)}</li>
-            ))}
-          </ListTag>
-        );
+      if (i < lines.length) i++;
+      nodes.push(<CodeBlock key={`b-${k++}`} lang={lang} code={codeLines.join('\n')} onNotice={onNotice} />);
+      continue;
+    }
+
+    if (/^\s*(?:[-*_]\s*){3,}$/.test(line)) {
+      nodes.push(<hr key={`b-${k++}`} />);
+      i++;
+      continue;
+    }
+
+    const heading = line.match(/^(#{1,6})\s+(.*)$/);
+    if (heading) {
+      const level = Math.min(6, Math.max(2, heading[1].length + 1));
+      const Tag = `h${level}` as 'h2' | 'h3' | 'h4' | 'h5' | 'h6';
+      const key = `b-${k++}`;
+      nodes.push(<Tag key={key}>{renderInline(heading[2].trim(), key)}</Tag>);
+      i++;
+      continue;
+    }
+
+    if (line.startsWith('>')) {
+      const quoteLines: string[] = [];
+      while (i < lines.length && lines[i].startsWith('>')) {
+        quoteLines.push(lines[i].replace(/^>\s?/, ''));
+        i++;
       }
-      case 'table': {
-        const tableToken = token as Tokens.Table;
-        return (
-          <div key={key} className="ag-table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  {tableToken.header.map((cell, ci) => (
-                    <th key={`${key}-h-${ci}`}>{renderTokens(cell.tokens, `${key}-h-${ci}`, onNotice)}</th>
+      nodes.push(<blockquote key={`b-${k++}`}>{parseBlocks(quoteLines.join('\n'), onNotice)}</blockquote>);
+      continue;
+    }
+
+    if (line.includes('|') && i + 1 < lines.length && TABLE_SEP_RE.test(lines[i + 1])) {
+      const header = splitTableRow(line);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
+        rows.push(splitTableRow(lines[i++]));
+      }
+      const key = `b-${k++}`;
+      nodes.push(
+        <div key={key} className="ag-table-scroll">
+          <table>
+            <thead>
+              <tr>
+                {header.map((cell, ci) => (
+                  <th key={`${key}-h-${ci}`}>{renderInline(cell, `${key}-h-${ci}`)}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row, ri) => (
+                <tr key={`${key}-r-${ri}`}>
+                  {row.map((cell, ci) => (
+                    <td key={`${key}-c-${ri}-${ci}`}>{renderInline(cell, `${key}-c-${ri}-${ci}`)}</td>
                   ))}
                 </tr>
-              </thead>
-              <tbody>
-                {tableToken.rows.map((row, ri) => (
-                  <tr key={`${key}-r-${ri}`}>
-                    {row.map((cell, ci) => (
-                      <td key={`${key}-c-${ri}-${ci}`}>{renderTokens(cell.tokens, `${key}-c-${ri}-${ci}`, onNotice)}</td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        );
-      }
-      case 'link':
-        return <span key={key} className="ag-link-text">{renderTokens(token.tokens, key, onNotice)}</span>;
-      case 'space':
-        return null;
-      default:
-        if ('tokens' in token && Array.isArray(token.tokens)) {
-          return <React.Fragment key={key}>{renderTokens(token.tokens, key, onNotice)}</React.Fragment>;
-        }
-        return <React.Fragment key={key}>{('text' in token ? token.text : undefined) ?? token.raw ?? ''}</React.Fragment>;
+              ))}
+            </tbody>
+          </table>
+        </div>,
+      );
+      continue;
     }
-  });
+
+    const ulMatch = line.match(/^\s*[-*+]\s+(.*)$/);
+    const olMatch = !ulMatch ? line.match(/^\s*(\d+)\.\s+(.*)$/) : null;
+    if (ulMatch || olMatch) {
+      const ordered = Boolean(olMatch);
+      const start = olMatch ? Number(olMatch[1]) : undefined;
+      const items: string[] = [];
+      const itemRe = ordered ? /^\s*\d+\.\s+(.*)$/ : /^\s*[-*+]\s+(.*)$/;
+      while (i < lines.length) {
+        const m = lines[i].match(itemRe);
+        if (!m) break;
+        items.push(m[1]);
+        i++;
+      }
+      const key = `b-${k++}`;
+      const ListTag = ordered ? 'ol' : 'ul';
+      nodes.push(
+        <ListTag key={key} start={ordered && start !== 1 ? start : undefined}>
+          {items.map((item, idx) => (
+            <li key={`${key}-li-${idx}`}>{renderInline(item, `${key}-li-${idx}`)}</li>
+          ))}
+        </ListTag>,
+      );
+      continue;
+    }
+
+    const paraLines: string[] = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(`{3,}|~{3,})/.test(lines[i]) &&
+      !/^#{1,6}\s+/.test(lines[i]) &&
+      !lines[i].startsWith('>') &&
+      !/^\s*(?:[-*+]|\d+\.)\s+/.test(lines[i]) &&
+      !/^\s*(?:[-*_]\s*){3,}$/.test(lines[i])
+    ) {
+      paraLines.push(lines[i++]);
+    }
+    const key = `b-${k++}`;
+    nodes.push(
+      <p key={key}>
+        {paraLines.map((pl, idx) => (
+          <React.Fragment key={`${key}-l-${idx}`}>
+            {idx > 0 && <br />}
+            {renderInline(pl, `${key}-l-${idx}`)}
+          </React.Fragment>
+        ))}
+      </p>,
+    );
+  }
+
+  return nodes;
 }
 
-export function MarkdownView({ text, onNotice }: MarkdownViewProps) {
-  let parsed: Token[] | null = null;
-  try {
-    parsed = lexer(text);
-  } catch {
-    parsed = null;
-  }
-  if (!parsed) {
-    return <div className="ag-markdown">{text}</div>;
-  }
-  return <div className="ag-markdown">{renderTokens(parsed, 'md', onNotice)}</div>;
-}
+export const MarkdownView = memo(function MarkdownView({ text, onNotice }: MarkdownViewProps) {
+  const rendered = useMemo(() => parseBlocks(text, onNotice), [text, onNotice]);
+  return <div className="ag-markdown">{rendered}</div>;
+});

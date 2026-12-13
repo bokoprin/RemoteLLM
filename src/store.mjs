@@ -10,6 +10,62 @@ export const token = () => randomBytes(32).toString('base64url');
 export const json = value => JSON.stringify(value);
 export const idPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+const CREDENTIAL_RE = /^[\w-]{43}$/;
+const PAGE_SIZE = 40;
+
+const SCHEMA_SQL = `
+  PRAGMA journal_mode = WAL;
+  PRAGMA synchronous = FULL;
+  PRAGMA busy_timeout = 4000;
+  PRAGMA temp_store = MEMORY;
+  PRAGMA cache_size = -16000;
+  PRAGMA mmap_size = 67108864;
+  CREATE TABLE IF NOT EXISTS projects (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT UNIQUE NOT NULL,
+    root TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE TABLE IF NOT EXISTS sessions (
+    id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
+    updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, run TEXT,
+    pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0,
+    provider TEXT, model TEXT, auto_title INTEGER NOT NULL DEFAULT 0, stats TEXT,
+    kind TEXT NOT NULL DEFAULT 'coding', pinned INTEGER NOT NULL DEFAULT 0,
+    web_search INTEGER NOT NULL DEFAULT 0, system_prompt TEXT
+  );
+  CREATE TABLE IF NOT EXISTS events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
+    time TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS events_session ON events(session,seq);
+  CREATE INDEX IF NOT EXISTS sessions_list ON sessions(pinned DESC,updated DESC,id);
+  CREATE TABLE IF NOT EXISTS requests (
+    id TEXT PRIMARY KEY, device TEXT NOT NULL, action TEXT NOT NULL,
+    fingerprint TEXT NOT NULL, result TEXT NOT NULL
+  );
+  CREATE TABLE IF NOT EXISTS devices (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, scopes TEXT NOT NULL, code TEXT UNIQUE,
+    expires INTEGER, credential TEXT UNIQUE, revoked INTEGER NOT NULL DEFAULT 0,
+    push TEXT, push_error TEXT
+  );
+  CREATE TABLE IF NOT EXISTS launcher_codes (code TEXT PRIMARY KEY, expires INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS audit (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, device TEXT NOT NULL,
+    action TEXT NOT NULL, target TEXT, request TEXT, outcome TEXT NOT NULL
+  );
+`;
+
+const SESSION_MIGRATIONS = [
+  ['provider', 'ALTER TABLE sessions ADD COLUMN provider TEXT'],
+  ['model', 'ALTER TABLE sessions ADD COLUMN model TEXT'],
+  ['auto_title', 'ALTER TABLE sessions ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0'],
+  ['stats', 'ALTER TABLE sessions ADD COLUMN stats TEXT'],
+  ['kind', "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'coding'"],
+  ['pinned', 'ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0'],
+  ['web_search', 'ALTER TABLE sessions ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0'],
+  ['system_prompt', 'ALTER TABLE sessions ADD COLUMN system_prompt TEXT'],
+];
+
 export class Problem extends Error {
   constructor(status, message) {
     super(message);
@@ -21,97 +77,189 @@ export class Store {
   constructor(directory) {
     mkdirSync(directory, { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(join(directory, 'state.sqlite'));
-    this.db.exec(`
-      PRAGMA journal_mode = WAL;
-      PRAGMA synchronous = FULL;
-      PRAGMA busy_timeout = 4000;
-      CREATE TABLE IF NOT EXISTS projects (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, path TEXT UNIQUE NOT NULL,
-        root TEXT NOT NULL, removed INTEGER NOT NULL DEFAULT 0
-      );
-      CREATE TABLE IF NOT EXISTS sessions (
-        id TEXT PRIMARY KEY, project TEXT NOT NULL, title TEXT NOT NULL, state TEXT NOT NULL,
-        updated TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0, run TEXT,
-        pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0,
-        provider TEXT, model TEXT, auto_title INTEGER NOT NULL DEFAULT 0, stats TEXT,
-        kind TEXT NOT NULL DEFAULT 'coding', pinned INTEGER NOT NULL DEFAULT 0,
-        web_search INTEGER NOT NULL DEFAULT 0, system_prompt TEXT
-      );
-      CREATE TABLE IF NOT EXISTS events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
-        time TEXT NOT NULL, kind TEXT NOT NULL, body TEXT NOT NULL
-      );
-      CREATE INDEX IF NOT EXISTS events_session ON events(session,seq);
-      CREATE TABLE IF NOT EXISTS requests (
-        id TEXT PRIMARY KEY, device TEXT NOT NULL, action TEXT NOT NULL,
-        fingerprint TEXT NOT NULL, result TEXT NOT NULL
-      );
-      CREATE TABLE IF NOT EXISTS devices (
-        id TEXT PRIMARY KEY, name TEXT NOT NULL, scopes TEXT NOT NULL, code TEXT UNIQUE,
-        expires INTEGER, credential TEXT UNIQUE, revoked INTEGER NOT NULL DEFAULT 0,
-        push TEXT, push_error TEXT
-      );
-      CREATE TABLE IF NOT EXISTS launcher_codes (code TEXT PRIMARY KEY, expires INTEGER NOT NULL);
-      CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS audit (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT, time TEXT NOT NULL, device TEXT NOT NULL,
-        action TEXT NOT NULL, target TEXT, request TEXT, outcome TEXT NOT NULL
-      );
-    `);
+    this._stmts = new Map();
+    this._waiters = new Map();
+    this._txDepth = 0;
+    this._pendingSessions = new Set();
+    this.homeVersion = 1;
+
+    this.db.exec(SCHEMA_SQL);
     const cols = new Set(this.all('PRAGMA table_info(sessions)').map(c => c.name));
-    if (!cols.has('provider')) this.db.exec('ALTER TABLE sessions ADD COLUMN provider TEXT');
-    if (!cols.has('model')) this.db.exec('ALTER TABLE sessions ADD COLUMN model TEXT');
-    if (!cols.has('auto_title')) this.db.exec('ALTER TABLE sessions ADD COLUMN auto_title INTEGER NOT NULL DEFAULT 0');
-    if (!cols.has('stats')) this.db.exec('ALTER TABLE sessions ADD COLUMN stats TEXT');
-    if (!cols.has('kind')) this.db.exec("ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'coding'");
-    if (!cols.has('pinned')) this.db.exec('ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0');
-    if (!cols.has('web_search')) this.db.exec('ALTER TABLE sessions ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0');
-    if (!cols.has('system_prompt')) this.db.exec('ALTER TABLE sessions ADD COLUMN system_prompt TEXT');
+    for (const [col, sql] of SESSION_MIGRATIONS) {
+      if (!cols.has(col)) this.db.exec(sql);
+    }
   }
-  get(sql, ...args) { return this.db.prepare(sql).get(...args); }
-  all(sql, ...args) { return this.db.prepare(sql).all(...args); }
-  run(sql, ...args) { return this.db.prepare(sql).run(...args); }
+
+  _stmt(sql) {
+    let entry = this._stmts.get(sql);
+    if (!entry) {
+      entry = {
+        stmt: this.db.prepare(sql),
+        affectsAccess: /^\s*(?:UPDATE|DELETE)\s+(?:FROM\s+)?(?:devices|projects)\b/i.test(sql),
+      };
+      this._stmts.set(sql, entry);
+    }
+    return entry;
+  }
+
+  get(sql, ...args) { return this._stmt(sql).stmt.get(...args); }
+  all(sql, ...args) { return this._stmt(sql).stmt.all(...args); }
+  run(sql, ...args) {
+    const entry = this._stmt(sql);
+    const res = entry.stmt.run(...args);
+    this.homeVersion++;
+    if (entry.affectsAccess && res.changes > 0) this.notifyAllSessions();
+    return res;
+  }
+
+  bumpVersion() {
+    this.homeVersion++;
+  }
+
+  notifySession(sessionId) {
+    if (this._txDepth > 0) {
+      this._pendingSessions.add(sessionId);
+      return;
+    }
+    this._flushSessionWaiters(sessionId);
+  }
+
+  notifyAllSessions() {
+    for (const sessionId of this._waiters.keys()) {
+      this._flushSessionWaiters(sessionId);
+    }
+  }
+
+  _flushSessionWaiters(sessionId) {
+    const set = this._waiters.get(sessionId);
+    if (!set || set.size === 0) return;
+    this._waiters.delete(sessionId);
+    for (const wake of set) wake();
+  }
+
+  waitForSession(sessionId, timeoutMs, signal) {
+    return new Promise(resolve => {
+      if (signal?.aborted) {
+        resolve(false);
+        return;
+      }
+      let settled = false;
+      const done = notified => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+        const set = this._waiters.get(sessionId);
+        if (set) {
+          set.delete(onNotify);
+          if (set.size === 0) this._waiters.delete(sessionId);
+        }
+        resolve(notified);
+      };
+      const onNotify = () => done(true);
+      const onAbort = () => done(false);
+      let set = this._waiters.get(sessionId);
+      if (!set) {
+        set = new Set();
+        this._waiters.set(sessionId, set);
+      }
+      set.add(onNotify);
+      signal?.addEventListener('abort', onAbort, { once: true });
+      const timer = setTimeout(() => done(false), timeoutMs);
+      timer.unref?.();
+    });
+  }
+
   transaction(work) {
-    this.db.exec('BEGIN IMMEDIATE');
+    const outer = this._txDepth === 0;
+    if (outer) this.db.exec('BEGIN IMMEDIATE');
+    this._txDepth++;
     try {
       const result = work();
-      this.db.exec('COMMIT');
+      this._txDepth--;
+      if (outer) {
+        this.db.exec('COMMIT');
+        this.homeVersion++;
+        if (this._pendingSessions.size > 0) {
+          const sessions = [...this._pendingSessions];
+          this._pendingSessions.clear();
+          for (const sid of sessions) this._flushSessionWaiters(sid);
+        }
+      }
       return result;
     } catch (error) {
-      this.db.exec('ROLLBACK');
+      this._txDepth--;
+      if (outer) {
+        this._pendingSessions.clear();
+        this.db.exec('ROLLBACK');
+      }
       throw error;
     }
   }
+
   setting(key, fallback) {
     const row = this.get('SELECT value FROM settings WHERE key=?', key);
     return row ? JSON.parse(row.value) : fallback;
   }
+
   save(key, value) {
     this.run('INSERT OR REPLACE INTO settings VALUES (?,?)', key, json(value));
+    this.homeVersion++;
   }
+
   event(session, kind, body) {
     const time = stamp();
     this.run('INSERT INTO events(session,time,kind,body) VALUES (?,?,?,?)', session, time, kind, json(body));
     this.run('UPDATE sessions SET updated=? WHERE id=?', time, session);
+    this.homeVersion++;
+    this.notifySession(session);
   }
+
   state(session, state, reason = '', unresolved = 0) {
-    this.run('UPDATE sessions SET state=?,unresolved=? WHERE id=?', state, unresolved, session);
-    this.event(session, 'state', { state, reason });
+    const time = stamp();
+    this.run('UPDATE sessions SET state=?,unresolved=?,updated=? WHERE id=?', state, unresolved, time, session);
+    this.run('INSERT INTO events(session,time,kind,body) VALUES (?,?,?,?)', session, time, 'state', json({ state, reason }));
+    this.homeVersion++;
+    this.notifySession(session);
   }
+
   events(session, before, after) {
-    const rows = before !== null || after === null
-      ? this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq<? ORDER BY seq DESC LIMIT 40', session, before || Number.MAX_SAFE_INTEGER).reverse()
-      : this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT 40', session, after);
-    return {
-      events: rows.map(row => ({ ...row, body: JSON.parse(row.body) })),
-      older: Boolean(rows.length && this.get('SELECT 1 FROM events WHERE session=? AND seq<? LIMIT 1', session, rows[0].seq)),
-      more: Boolean(rows.length && this.get('SELECT 1 FROM events WHERE session=? AND seq>? LIMIT 1', session, rows.at(-1).seq)),
-    };
+    const backward = before !== null || after === null;
+    const raw = backward
+      ? this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq<? ORDER BY seq DESC LIMIT ?',
+        session, before || Number.MAX_SAFE_INTEGER, PAGE_SIZE + 1)
+      : this.all('SELECT seq,time,kind,body FROM events WHERE session=? AND seq>? ORDER BY seq LIMIT ?',
+        session, after, PAGE_SIZE + 1);
+
+    const hasExtra = raw.length > PAGE_SIZE;
+    const sliced = hasExtra ? raw.slice(0, PAGE_SIZE) : raw;
+    if (backward) sliced.reverse();
+
+    const parsed = new Array(sliced.length);
+    for (let i = 0; i < sliced.length; i++) {
+      const row = sliced[i];
+      parsed[i] = { seq: row.seq, time: row.time, kind: row.kind, body: JSON.parse(row.body) };
+    }
+
+    if (parsed.length === 0) {
+      return { events: parsed, older: false, more: false };
+    }
+
+    const older = backward
+      ? hasExtra
+      : Boolean(this.get('SELECT 1 FROM events WHERE session=? AND seq<? LIMIT 1', session, parsed[0].seq));
+    const more = backward
+      ? (before !== null && Boolean(this.get('SELECT 1 FROM events WHERE session=? AND seq>? LIMIT 1', session, parsed[parsed.length - 1].seq)))
+      : hasExtra;
+
+    return { events: parsed, older, more };
   }
+
   audit(device, action, target, request, outcome) {
     this.run('INSERT INTO audit(time,device,action,target,request,outcome) VALUES (?,?,?,?,?,?)',
       stamp(), device, action, target, request, outcome);
   }
+
   issue(name, scopes) {
     const id = randomUUID();
     const code = token();
@@ -120,6 +268,7 @@ export class Store {
     this.audit('local', 'device.issue', id, null, 'issued');
     return { id, code };
   }
+
   issueLauncher() {
     const code = token();
     const now = Date.now();
@@ -129,6 +278,7 @@ export class Store {
     });
     return code;
   }
+
   redeem(code, credential, local = false) {
     return this.transaction(() => {
       const key = hash(code);
@@ -151,14 +301,17 @@ export class Store {
       return scopes;
     });
   }
+
   authenticate(credential) {
-    if (!credential || !/^[\w-]{43}$/.test(credential)) return null;
+    if (!credential || !CREDENTIAL_RE.test(credential)) return null;
     const row = this.get('SELECT id,name,scopes FROM devices WHERE credential=? AND revoked=0 AND expires>?', hash(credential), Date.now());
-    return row ? { ...row, scopes: JSON.parse(row.scopes) } : null;
+    return row ? { id: row.id, name: row.name, scopes: JSON.parse(row.scopes) } : null;
   }
+
   visible(device, project) {
     return device.scopes.projects === '*' || device.scopes.projects?.includes(project);
   }
+
   session(device, id) {
     const row = this.get(`SELECT s.*,p.path,p.root,p.name AS project_name,p.removed AS project_removed
       FROM sessions s LEFT JOIN projects p ON s.project=p.id WHERE s.id=?`, id);
@@ -169,6 +322,7 @@ export class Store {
     }
     return row;
   }
+
   request(device, id, action, payload, apply) {
     if (!idPattern.test(id ?? '')) throw new Problem(400, '要求IDが無効です。');
     const fingerprint = hash(json(payload));
@@ -186,6 +340,7 @@ export class Store {
       return result;
     });
   }
+
   result(id, value) {
     const previous = this.get('SELECT result FROM requests WHERE id=?', id);
     if (previous) this.run('UPDATE requests SET result=? WHERE id=?', json({ ...JSON.parse(previous.result), ...value }), id);

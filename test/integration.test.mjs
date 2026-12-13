@@ -77,8 +77,9 @@ function fake() {
 
 async function fixture(t, role = 'dev', options = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'remotellm-test-'));
-  const localOrigin = 'http://127.0.0.1:' + await port();
-  const config = { role, localOrigin, publicOrigin: 'https://test.example.ts.net', maxConcurrent: 2, pi,
+  const portNum = await port();
+  const localOrigin = 'http://127.0.0.1:' + portNum;
+  const config = { role, port: portNum, localOrigin, publicOrigin: 'https://test.example.ts.net', maxConcurrent: 2, pi,
     data: join(directory, 'state'), gpu: { model: pi.model, deadlineMs: 150 }, ...options.config };
   const store = new Store(config.data);
   const app = createApp(config, store, options);
@@ -694,4 +695,57 @@ test('WindowsローカルHTTPで受付と別クライアントへの状態反映
     const values = results.map(result => result[name]).sort((a, b) => a - b);
     t.diagnostic(name + ' p50=' + values[9].toFixed(1) + 'ms p95=' + values[18].toFixed(1) + 'ms');
   }
+});
+
+test('lanAccess 有効時はプライベートIPと.localを許可し、無効時や外部ホスト・admin登録を拒否する', async t => {
+  const { request: httpRequest } = await import('node:http');
+  const sendRaw = (targetUrl, { method = 'GET', headers = {}, body = null } = {}) => new Promise((resolve, reject) => {
+    const u = new URL(targetUrl);
+    const req = httpRequest({ hostname: u.hostname, port: u.port, path: u.pathname + u.search, method, headers }, res => {
+      const chunks = [];
+      res.on('data', c => chunks.push(c));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString('utf8') }));
+    });
+    req.on('error', reject);
+    if (body) req.write(body);
+    req.end();
+  });
+
+  const appOff = await fixture(t, 'dev', { config: { lanAccess: false } });
+  const offPort = appOff.config.port;
+  assert.equal((await sendRaw(appOff.config.localOrigin + '/', { headers: { Host: `192.168.10.7:${offPort}` } })).status, 403);
+
+  const appOn = await fixture(t, 'dev', { config: { lanAccess: true } });
+  const onPort = appOn.config.port;
+  for (const lanHost of [`192.168.10.7:${onPort}`, `zenbook.local:${onPort}`]) {
+    assert.equal((await sendRaw(appOn.config.localOrigin + '/', { headers: { Host: lanHost } })).status, 200);
+  }
+
+  const lanHost = `192.168.10.7:${onPort}`;
+  const lanOrigin = `http://${lanHost}`;
+  const ctrlCode = appOn.store.issue('スマホ', { manage: false, control: true, projects: '*' }).code;
+  const pairRes = await sendRaw(appOn.config.localOrigin + '/api/pair', {
+    method: 'POST',
+    headers: { Host: lanHost, Origin: lanOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: ctrlCode }),
+  });
+  assert.equal(pairRes.status, 200);
+  const setCookie = pairRes.headers['set-cookie'][0];
+  assert.ok(!setCookie.includes('Secure'));
+  const cookie = setCookie.split(';')[0];
+
+  assert.equal((await sendRaw(appOn.config.localOrigin + '/api/home', { headers: { Host: lanHost, Cookie: cookie } })).status, 200);
+
+  const admCode = appOn.store.issue('LanAdmin', { manage: true, control: true, projects: '*' }).code;
+  const admPair = await sendRaw(appOn.config.localOrigin + '/api/pair', {
+    method: 'POST',
+    headers: { Host: lanHost, Origin: lanOrigin, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ code: admCode }),
+  });
+  assert.equal(admPair.status, 403);
+
+  for (const badHost of [`evil.example:${onPort}`, `8.8.8.8:${onPort}`, '192.168.10.7:9999', `sub.zenbook.local:${onPort}`]) {
+    assert.equal((await sendRaw(appOn.config.localOrigin + '/', { headers: { Host: badHost } })).status, 403);
+  }
+  assert.equal((await sendRaw(appOn.config.localOrigin + '/', { headers: { Host: lanHost, 'X-Forwarded-For': '192.168.10.50' } })).status, 403);
 });

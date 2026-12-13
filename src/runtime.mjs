@@ -5,6 +5,9 @@ import { launchPi, summarizeTitle } from './pi.mjs';
 
 const dialogs = new Set(['select', 'confirm', 'input', 'editor']);
 const passiveEvents = new Set(['agent_start', 'turn_start', 'turn_end', 'message_start', 'agent_end']);
+const toolEvents = new Set(['tool_execution_start', 'tool_execution_update', 'tool_execution_end']);
+const notifyStates = new Set(['complete', 'failed', 'interrupted']);
+const pendingDeliveries = new Set(['queued', 'sending']);
 const outputText = (content, limit = 48_000) => Array.isArray(content)
   ? redact(content.filter(part => part.type === 'text').map(part => part.text).join('\n'), limit) : '';
 
@@ -41,7 +44,7 @@ export class Runtime {
       }
       for (const request of store.all('SELECT id,result FROM requests')) {
         const result = JSON.parse(request.result);
-        if (['queued', 'sending'].includes(result.delivery)) store.result(request.id, { delivery: 'unknown' });
+        if (pendingDeliveries.has(result.delivery)) store.result(request.id, { delivery: 'unknown' });
       }
     });
   }
@@ -52,23 +55,18 @@ export class Runtime {
     if (session.stats) {
       try { stats = JSON.parse(session.stats); } catch { stats = null; }
     }
-    const active = activeStates.has(session.state);
-    const entry = run ?? (session.state === 'queued'
-      ? this.waiting.find(item => item.session.id === session.id && item.session.run === session.run)
-      : null);
-    let metrics = active ? null : this.lastMetrics.get(session.id) ?? null;
-    if (active && entry && entry.session.run === session.run) {
-      const m = run?.metrics;
-      const now = performance.now();
-      const delta = m ? Math.max(0, now - m.phaseSince) : 0;
+    let metrics = this.lastMetrics.get(session.id) ?? null;
+    if (run?.metrics) {
+      const m = run.metrics;
+      const now = Date.now();
+      const delta = Math.max(0, now - m.phaseSince);
       metrics = {
-        phase: m?.phase ?? 'idle',
-        elapsedMs: Math.max(0, now - entry.queuedAt),
-        llmMs: (m?.llmMs ?? 0) + (m?.phase === 'llm' ? delta : 0),
-        toolMs: (m?.toolMs ?? 0) + (m?.phase === 'tool' ? delta : 0),
-        compactionMs: (m?.compactionMs ?? 0) + (m?.phase === 'compaction' ? delta : 0),
-        toolCount: m?.toolCount ?? 0,
-        activeTool: m?.activeTool ?? null,
+        phase: m.phase,
+        llmMs: m.llmMs + (m.phase === 'llm' ? delta : 0),
+        toolMs: m.toolMs + (m.phase === 'tool' ? delta : 0),
+        compactionMs: m.compactionMs + (m.phase === 'compaction' ? delta : 0),
+        toolCount: m.toolCount,
+        activeTool: m.activeTool,
       };
     }
     return {
@@ -91,11 +89,10 @@ export class Runtime {
     if (activeStates.has(session.state) || session.unresolved || session.archived || !session.pi_id) {
       throw new Problem(409, 'このセッションではコンテキスト圧縮を実行できません。');
     }
-    const queuedAt = performance.now();
     const run = randomUUID();
     this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
     this.store.state(session.id, 'queued', 'コンテキスト圧縮の実行枠を待っています。');
-    this.waiting.push({ session: { ...session, run }, queuedAt, id, text: '', images: [], mode: 'compact' });
+    this.waiting.push({ session: { ...session, run }, id, text: '', images: [], mode: 'compact' });
     setImmediate(() => this.drain());
     return { target: session.id, run, delivery: 'queued' };
   }
@@ -105,7 +102,6 @@ export class Runtime {
     if (activeStates.has(session.state) || session.unresolved || session.archived) {
       throw new Problem(409, 'このセッションでは新しい実行を開始できません。');
     }
-    const queuedAt = performance.now();
     const run = randomUUID();
     this.store.run('UPDATE sessions SET run=? WHERE id=?', run, session.id);
     this.store.event(session.id, 'instruction', {
@@ -115,7 +111,7 @@ export class Runtime {
       ...(images.length ? { images: images.map(img => ({ mimeType: img.mimeType })) } : {}),
     });
     this.store.state(session.id, 'queued', '実行枠または作業フォルダの空きを待っています。');
-    this.waiting.push({ session: { ...session, run }, queuedAt, id, text, images });
+    this.waiting.push({ session: { ...session, run }, id, text, images });
     setImmediate(() => this.drain());
     return { target: session.id, run, delivery: 'queued' };
   }
@@ -338,9 +334,9 @@ export class Runtime {
   }
 
   switchPhase(run, nextPhase, activeTool = null) {
-    const now = performance.now();
-    run.metrics ??= { phase: 'llm', phaseSince: now, startedAt: now, llmMs: 0, toolMs: 0, compactionMs: 0, waitingMs: 0, toolCount: 0, activeTool: null };
+    run.metrics ??= { phase: 'llm', phaseSince: Date.now(), startedAt: Date.now(), llmMs: 0, toolMs: 0, compactionMs: 0, waitingMs: 0, toolCount: 0, activeTool: null };
     const m = run.metrics;
+    const now = Date.now();
     const delta = Math.max(0, now - m.phaseSince);
     if (m.phase === 'llm') m.llmMs += delta;
     else if (m.phase === 'tool') m.toolMs += delta;
@@ -367,8 +363,8 @@ export class Runtime {
     }
     if (type === 'message_update') {
       const delta = message.assistantMessageEvent;
-      if (delta?.type === 'text_delta') {
-        run.stream = (run.stream ?? '') + redact(delta.delta, 16_000);
+      if (delta?.type === 'text_delta' && typeof delta.delta === 'string' && delta.delta.length) {
+        (run.streamParts ??= []).push(delta.delta);
         if (!run.flush) run.flush = setTimeout(() => this.flush(run), 75);
       }
       return;
@@ -396,7 +392,7 @@ export class Runtime {
       }
       return;
     }
-    if (['tool_execution_start', 'tool_execution_update', 'tool_execution_end'].includes(type)) {
+    if (toolEvents.has(type)) {
       const call = redact(message.toolCallId, 140);
       const tool = redact(message.toolName, 200);
       if (type === 'tool_execution_start') {
@@ -501,8 +497,11 @@ export class Runtime {
   flush(run) {
     clearTimeout(run.flush);
     run.flush = null;
-    if (run.stream) this.store.event(run.session.id, 'stream', { text: redact(run.stream, 24_000) });
-    run.stream = '';
+    if (run.streamParts?.length) {
+      const joined = run.streamParts.length === 1 ? run.streamParts[0] : run.streamParts.join('');
+      run.streamParts.length = 0;
+      if (joined) this.store.event(run.session.id, 'stream', { text: redact(joined, 24_000) });
+    }
   }
 
   workResult(run, code) {
@@ -539,13 +538,13 @@ export class Runtime {
       this.store.event(run.session.id, 'dialog_clear', {});
       this.store.state(run.session.id, state, reason, unresolved);
       const request = JSON.parse(this.store.get('SELECT result FROM requests WHERE id=?', run.id)?.result ?? '{}');
-      if (['queued', 'sending'].includes(request.delivery)) {
+      if (pendingDeliveries.has(request.delivery)) {
         const delivery = state === 'stopped' && !run.pi ? 'cancelled' : 'unknown';
         this.store.result(run.id, { delivery });
         this.store.event(run.session.id, 'delivery', { request: run.id, delivery });
       }
     });
-    if (['complete', 'failed', 'interrupted'].includes(state)) void this.notify(run.session, state);
+    if (notifyStates.has(state)) void this.notify(run.session, state);
   }
 
   finish(run, state, reason, unresolved = 0) {
@@ -561,7 +560,7 @@ export class Runtime {
         activeTool: null,
       });
       this.store.event(run.session.id, 'metrics', {
-        state, totalMs: Math.max(0, performance.now() - run.metrics.startedAt),
+        state, totalMs: Math.max(0, Date.now() - run.metrics.startedAt),
         llmMs: run.metrics.llmMs, toolMs: run.metrics.toolMs, compactionMs: run.metrics.compactionMs,
         waitingMs: run.metrics.waitingMs, toolCount: run.metrics.toolCount,
       });

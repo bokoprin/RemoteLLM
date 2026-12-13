@@ -1,10 +1,9 @@
-import { useEffect, useMemo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import { ChevronRight, ChevronDown, Terminal, CheckCircle2, XCircle, Loader2 } from 'lucide-react';
 import { SESSION_STATES } from '../api';
 import type { ActivityTurn, ToolStep } from '../timeline';
 import type { SessionMetrics } from '../types';
 import { MarkdownView } from './MarkdownView';
-import { activityTiming } from '../activityTiming';
 
 function formatDurationSec(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
@@ -32,7 +31,7 @@ function currentToolLabel(tool: ToolStep): string {
   }
 }
 
-function ToolDetails({ tool }: { tool: ToolStep }) {
+const ToolDetails = memo(function ToolDetails({ tool }: { tool: ToolStep }) {
   const ended = tool.phase === 'end';
   return (
     <details className="ag-tool-item">
@@ -50,9 +49,9 @@ function ToolDetails({ tool }: { tool: ToolStep }) {
       {tool.output && <pre className="ag-tool-pre">{tool.output}</pre>}
     </details>
   );
-}
+});
 
-export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEarlier, loadingEarlier }: {
+export const ActivityGroup = memo(function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEarlier, loadingEarlier }: {
   group: ActivityTurn;
   streaming?: boolean;
   metrics?: SessionMetrics | null;
@@ -61,44 +60,56 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
   loadingEarlier?: boolean;
 }) {
   const [open, setOpen] = useState(false);
-  const [now, setNow] = useState(() => performance.now());
-  const receivedAt = useMemo(() => performance.now(), [group.key, metrics]);
+  const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!group.active) return;
-    setNow(performance.now());
-    const timer = window.setInterval(() => setNow(performance.now()), 1000);
+    setNow(Date.now());
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(timer);
-  }, [group.active, group.key]);
+  }, [group.active]);
 
-  const tools = group.steps.filter(step => step.kind === 'tool');
-  const recent = group.steps.slice().reverse();
-  const running = recent.find(step => step.kind === 'tool' && (step.phase === 'start' || step.phase === 'update'));
-  const error = recent.find(step => step.kind === 'log' && step.error);
-  const failed = tools.filter(tool => tool.failed).length;
+  let toolCount = 0;
+  let failed = 0;
+  let hasApplied = false;
+  let running: ToolStep | undefined;
+  let error: { kind: 'log'; text: string } | undefined;
+  let latestProgress: { kind: 'progress'; time: string; text: string } | undefined;
+
+  for (let i = group.steps.length - 1; i >= 0; i--) {
+    const step = group.steps[i];
+    if (step.kind === 'tool') {
+      toolCount++;
+      if (step.failed) failed++;
+      if (!running && (step.phase === 'start' || step.phase === 'update')) running = step;
+    } else if (step.kind === 'log') {
+      if (!error && step.error) error = step;
+      if (!hasApplied && step.text === 'Pi に指示が適用されました。') hasApplied = true;
+    } else if (step.kind === 'progress' && !latestProgress) {
+      latestProgress = step;
+    }
+  }
+
   const isComplete = !group.active && group.state === 'complete';
   const isTerminalError = Boolean(error) || (!group.active && ['failed', 'interrupted', 'stopped'].includes(group.state ?? ''));
   const showError = isTerminalError || (group.active && failed > 0);
-  const liveTiming = group.active && metrics ? activityTiming(metrics, now - receivedAt, group.state) : null;
-  const elapsed = liveTiming?.elapsedMs !== undefined
-    ? formatDurationSec(liveTiming.elapsedMs / 1000)
-    : formatElapsed(group.startedAt, Date.parse(group.endedAt));
+  const elapsed = formatElapsed(group.startedAt, group.active ? now : Date.parse(group.endedAt));
   const breakdown =
-    liveTiming && (liveTiming.llmMs > 0 || liveTiming.toolMs > 0)
-      ? ` (推論 ${formatDurationSec(liveTiming.llmMs / 1000)} / ツール ${formatDurationSec(liveTiming.toolMs / 1000)})`
+    metrics && (metrics.llmMs > 0 || metrics.toolMs > 0)
+      ? ` (推論 ${formatDurationSec(metrics.llmMs / 1000)} / ツール ${formatDurationSec(metrics.toolMs / 1000)})`
       : '';
   let label = '作業ログ';
   if (group.active) {
     if (group.state === 'queued') label = '実行枠を待機中';
     else if (group.state === 'waiting') label = '入力・承認を待っています';
     else if (group.state === 'stopping') label = '停止処理中';
-    else if (running?.kind === 'tool') label = currentToolLabel(running);
+    else if (running) label = currentToolLabel(running);
     else if (streaming) label = '回答を生成中';
-    else if (tools.length) label = 'ツールの結果を確認中';
-    else if (group.steps.some(step => step.kind === 'log' && step.text === 'Pi に指示が適用されました。')) label = 'Pi が処理中';
+    else if (toolCount) label = 'ツールの結果を確認中';
+    else if (hasApplied) label = 'Pi が処理中';
     else label = 'Pi を準備中';
   } else {
     if (group.state && SESSION_STATES[group.state]) label = `${SESSION_STATES[group.state]} · 作業ログ`;
-    if (tools.length) label += ` · ツール ${tools.length}件`;
+    if (toolCount) label += ` · ツール ${toolCount}件`;
   }
 
   return (
@@ -116,11 +127,17 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
       </button>
       {showError && (
         <div className="ag-activity-error">
-          {error?.kind === 'log' ? error.text : `失敗したツール ${failed}件`}
+          {error ? error.text : `失敗したツール ${failed}件`}
         </div>
       )}
       {isComplete && failed > 0 && !error && (
         <div className="ag-activity-note">途中のツール失敗 {failed}件</div>
+      )}
+      {group.active && !open && latestProgress && (
+        <div className="ag-activity-live-progress">
+          <span className="ag-activity-time">{new Date(latestProgress.time).toLocaleTimeString()}</span>
+          <MarkdownView text={latestProgress.text} onNotice={onNotice} />
+        </div>
       )}
       {open && (
         <div className="ag-activity-body">
@@ -139,4 +156,4 @@ export function ActivityGroup({ group, streaming, metrics, onNotice, onExpandEar
       )}
     </section>
   );
-}
+});

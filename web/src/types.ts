@@ -93,8 +93,7 @@ export interface SessionStats {
 }
 
 export interface SessionMetrics {
-  phase: 'llm' | 'tool' | 'compaction' | 'waiting' | 'idle' | 'done';
-  elapsedMs?: number;
+  phase: 'llm' | 'tool' | 'idle' | 'done';
   llmMs: number;
   toolMs: number;
   toolCount: number;

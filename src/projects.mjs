@@ -117,13 +117,22 @@ export async function listProjectFolders(store, configuredRoot, relative) {
   };
 }
 
-async function git(cwd, args, maxBuffer = 1024 * 1024, overrides = []) {
+let cachedGitEnv = null;
+function gitEnv() {
+  if (cachedGitEnv) return cachedGitEnv;
   const env = { ...process.env, GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' };
-  for (const key of Object.keys(env)) if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|EXTERNAL_DIFF|CONFIG.*)$/i.test(key)) delete env[key];
+  for (const key of Object.keys(env)) {
+    if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|EXTERNAL_DIFF|CONFIG.*)$/i.test(key)) delete env[key];
+  }
   env.GIT_CONFIG_GLOBAL = process.platform === 'win32' ? 'NUL' : '/dev/null';
   env.GIT_CONFIG_NOSYSTEM = '1';
+  cachedGitEnv = Object.freeze(env);
+  return cachedGitEnv;
+}
+
+async function git(cwd, args, maxBuffer = 1024 * 1024, overrides = []) {
   const { stdout } = await exec('git', ['--no-pager', '-c', 'core.quotePath=false', '-c', 'core.fsmonitor=false',
-    '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd, env, maxBuffer, timeout: 12_000, windowsHide: true });
+    '-c', 'core.hooksPath=/dev/null', ...overrides, ...args], { cwd, env: gitEnv(), maxBuffer, timeout: 12_000, windowsHide: true });
   return stdout;
 }
 
@@ -269,15 +278,17 @@ export function listProjectFiles(projectPath, relPath = '') {
   const entries = [];
   for (const item of raw) {
     if (item.name === '.git' || item.name === 'node_modules' || item.isSymbolicLink()) continue;
-    const childPath = join(target, item.name);
-    let childInfo;
-    try { childInfo = lstatSync(childPath); } catch { continue; }
-    if (childInfo.isSymbolicLink()) continue;
-    if (childInfo.isDirectory()) {
-      entries.push({ name: item.name, path: rel ? `${rel}/${item.name}` : item.name, kind: 'dir', size: 0 });
-    } else if (childInfo.isFile()) {
-      entries.push({ name: item.name, path: rel ? `${rel}/${item.name}` : item.name, kind: 'file', size: childInfo.size });
+    const itemPath = rel ? `${rel}/${item.name}` : item.name;
+    if (item.isDirectory()) {
+      entries.push({ name: item.name, path: itemPath, kind: 'dir', size: 0 });
+      continue;
     }
+    if (!item.isFile()) continue;
+    try {
+      const childInfo = lstatSync(join(target, item.name));
+      if (childInfo.isSymbolicLink() || !childInfo.isFile()) continue;
+      entries.push({ name: item.name, path: itemPath, kind: 'file', size: childInfo.size });
+    } catch { /* Entry vanished during traversal. */ }
   }
   entries.sort((a, b) => (a.kind === b.kind ? a.name.localeCompare(b.name) : a.kind === 'dir' ? -1 : 1));
   return { path: rel, entries: entries.slice(0, 200), truncated: entries.length > 200 };

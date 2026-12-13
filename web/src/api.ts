@@ -86,6 +86,43 @@ export async function api<T>(route: string, data?: unknown, signal?: AbortSignal
   return result as T;
 }
 
+export async function apiConditional<T>(
+  route: string,
+  etag: string | null,
+  signal?: AbortSignal,
+): Promise<{ notModified: true; etag: string | null } | { notModified: false; data: T; etag: string | null }> {
+  const deadline = new AbortController();
+  const abort = () => deadline.abort();
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  const timer = setTimeout(abort, 17_000);
+  let response: Response;
+  try {
+    response = await fetch(route, {
+      method: 'GET',
+      headers: etag ? { 'If-None-Match': etag } : {},
+      cache: 'no-store',
+      signal: deadline.signal,
+    });
+    if (response.status === 304) {
+      return { notModified: true, etag: response.headers.get('etag') ?? etag };
+    }
+    const result = await response.json();
+    if (!response.ok) {
+      const errObj = result as { error?: string };
+      throw new ApiError(errObj.error ?? 'エラーが発生しました。', response.status);
+    }
+    return { notModified: false, data: result as T, etag: response.headers.get('etag') };
+  } catch (error) {
+    if (error instanceof ApiError) throw error;
+    if (signal?.aborted) throw error;
+    throw new ApiError('ホストとの通信が途切れました。', undefined, error);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', abort);
+  }
+}
+
 export async function mutate<T = Record<string, unknown>>(
   path: string,
   data: Record<string, unknown>,

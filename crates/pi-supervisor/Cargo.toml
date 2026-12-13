@@ -1,0 +1,9 @@
+[package]
+name = "pi-supervisor"
+version = "0.1.0"
+edition = "2024"
+description = "Ultra-lightweight Linux subreaper supervisor for RemoteLLM Pi sessions"
+
+[dependencies]
+libc = "0.2"
+sha2 = "0.10"

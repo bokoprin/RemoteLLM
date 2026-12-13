@@ -48,6 +48,9 @@ export function loadConfig(file) {
   if (!['dev', 'wake'].includes(role)) throw new Error('role が無効です。');
   const port = raw.port ?? (role === 'dev' ? 43120 : 43121);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('port が無効です。');
+  if (raw.lanAccess !== undefined && typeof raw.lanAccess !== 'boolean') {
+    throw new Error('lanAccess は真偽値で指定してください。');
+  }
   const config = {
     role,
     port,
@@ -58,6 +61,7 @@ export function loadConfig(file) {
     devOrigin: raw.devOrigin ? origin(raw.devOrigin) : null,
     pushSubject: raw.pushSubject ?? 'https://remote-llm.invalid',
     maxConcurrent: raw.maxConcurrent ?? 2,
+    lanAccess: raw.lanAccess === true,
   };
   if (!Number.isInteger(config.maxConcurrent) || config.maxConcurrent < 1 || config.maxConcurrent > 8) {
     throw new Error('maxConcurrent は 1～8 です。');

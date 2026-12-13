@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
@@ -48,7 +48,7 @@ interface SidebarProps {
   connected: boolean;
 }
 
-export function Sidebar({
+export const Sidebar = memo(function Sidebar({
   home,
   mode,
   onChangeMode,
@@ -464,4 +464,4 @@ export function Sidebar({
       </div>
     </aside>
   );
-}
+});

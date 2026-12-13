@@ -11,3 +11,7 @@ __pycache__/
 
 /dist/
 /.codex-attachments/
+target/
+/remotellm.exe
+/pi-supervisor
+/pi-supervisor.exe

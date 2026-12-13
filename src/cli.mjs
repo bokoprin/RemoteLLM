@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { hostname, networkInterfaces } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { loadConfig } from './config.mjs';
@@ -75,10 +76,26 @@ async function main() {
     const { server, runtime } = createApp(config, store, { stopSecret, stop: shutdown });
     await new Promise((resolve, reject) => {
       server.once('error', reject);
-      server.listen(config.port, '127.0.0.1', resolve);
+      server.listen(config.port, config.lanAccess ? '0.0.0.0' : '127.0.0.1', resolve);
     });
     writeFileSync(controlFile, stopSecret, { mode: 0o600 });
     console.log(`RemoteLLM ${config.role}: ${config.localOrigin}`);
+    if (config.lanAccess) {
+      for (const addrs of Object.values(networkInterfaces())) {
+        for (const addr of addrs ?? []) {
+          if (addr.family === 'IPv4' && !addr.internal) {
+            const [a, b] = addr.address.split('.').map(Number);
+            if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)) {
+              console.log(`  LAN: http://${addr.address}:${config.port}`);
+            }
+          }
+        }
+      }
+      const label = hostname().split('.')[0];
+      if (/^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$/.test(label) && label.length <= 63) {
+        console.log(`  LAN: http://${label}.local:${config.port}`);
+      }
+    }
     process.on('SIGINT', shutdown);
     process.on('SIGTERM', shutdown);
     return;

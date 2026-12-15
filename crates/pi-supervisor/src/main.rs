@@ -2,12 +2,15 @@
 //! Drop-in Rust replacement for scripts/pi-supervisor.py (~300 KB binary, <1ms startup, ~1MB RSS).
 
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use std::os::unix::io::AsRawFd;
@@ -160,24 +163,131 @@ fn run() -> io::Result<i32> {
         r#"{{"type":"remote_supervisor","state":"pi_exited","code":{code}}}"#
     ));
 
+    if drain_descendants()? {
+        report(r#"{"type":"remote_supervisor","state":"drained"}"#);
+    }
+    drop(lock_file);
+    Ok(code)
+}
+
+#[cfg(unix)]
+fn reap_children() -> io::Result<bool> {
     loop {
         let mut wstatus: libc::c_int = 0;
-        let pid = unsafe { libc::waitpid(-1, &mut wstatus, 0) };
-        if pid < 0 {
-            let err = io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            if err.raw_os_error() == Some(libc::ECHILD) {
-                break;
-            }
-            return Err(err);
+        let pid = unsafe { libc::waitpid(-1, &mut wstatus, libc::WNOHANG) };
+        if pid > 0 {
+            continue;
+        }
+        if pid == 0 {
+            return Ok(false);
+        }
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        if err.raw_os_error() == Some(libc::ECHILD) {
+            return Ok(true);
+        }
+        return Err(err);
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_reap(timeout: Duration) -> io::Result<bool> {
+    if reap_children()? {
+        return Ok(true);
+    }
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+        if reap_children()? {
+            return Ok(true);
+        }
+    }
+}
+
+fn parse_ppid_from_stat(stat: &str) -> Option<i32> {
+    let rparen = stat.rfind(')')?;
+    let after = stat.get(rparen + 1..)?;
+    let mut fields = after.split_whitespace();
+    let _state = fields.next()?;
+    fields.next()?.parse::<i32>().ok()
+}
+
+#[cfg(unix)]
+fn collect_descendants(root_pid: i32) -> Vec<i32> {
+    let Ok(entries) = fs::read_dir("/proc") else {
+        return Vec::new();
+    };
+    let mut children_by_ppid: HashMap<i32, Vec<i32>> = HashMap::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<i32>() else {
+            continue;
+        };
+        let stat_path = entry.path().join("stat");
+        let Ok(stat) = fs::read_to_string(stat_path) else {
+            continue;
+        };
+        if let Some(ppid) = parse_ppid_from_stat(&stat) {
+            children_by_ppid.entry(ppid).or_default().push(pid);
         }
     }
 
-    report(r#"{"type":"remote_supervisor","state":"drained"}"#);
-    drop(lock_file);
-    Ok(code)
+    let mut descendants = Vec::new();
+    let mut visited = HashSet::new();
+    let mut queue = VecDeque::new();
+    visited.insert(root_pid);
+    queue.push_back(root_pid);
+    while let Some(parent) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&parent) {
+            for &child in children {
+                if visited.insert(child) {
+                    descendants.push(child);
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    descendants
+}
+
+#[cfg(unix)]
+fn signal_descendants(root_pid: i32, sig: libc::c_int) {
+    for pid in collect_descendants(root_pid) {
+        unsafe {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn drain_descendants() -> io::Result<bool> {
+    // Allow fast-exiting children to finish cleanly before signalling.
+    if wait_for_reap(Duration::from_millis(500))? {
+        return Ok(true);
+    }
+    let self_pid = unsafe { libc::getpid() };
+    signal_descendants(self_pid, libc::SIGTERM);
+    if wait_for_reap(Duration::from_millis(3000))? {
+        return Ok(true);
+    }
+    signal_descendants(self_pid, libc::SIGKILL);
+    if wait_for_reap(Duration::from_millis(5000))? {
+        return Ok(true);
+    }
+    signal_descendants(self_pid, libc::SIGKILL);
+    wait_for_reap(Duration::from_millis(200))
 }
 
 #[cfg(not(unix))]
@@ -195,5 +305,17 @@ fn main() -> ExitCode {
             let _ = writeln!(io::stderr(), "{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ppid_from_stat;
+
+    #[test]
+    fn parses_ppid_with_spaces_and_parens_in_comm() {
+        let stat = "12345 (my (weird) proc) S 6789 12345 12345 0 -1 4194304 0 0 0 0";
+        assert_eq!(parse_ppid_from_stat(stat), Some(6789));
+        assert_eq!(parse_ppid_from_stat("bad stat"), None);
     }
 }

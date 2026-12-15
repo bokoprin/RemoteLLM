@@ -1,10 +1,11 @@
-import { memo, useState } from 'react';
+import { memo, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   ArrowRight,
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -48,6 +49,24 @@ interface SidebarProps {
   connected: boolean;
 }
 
+const COLLAPSED_STORAGE_KEY = 'ag-project-collapsed';
+
+function loadCollapsedProjects(): Record<string, boolean> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const result: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed)) {
+      if (typeof value === 'boolean') result[key] = value;
+    }
+    return result;
+  } catch {
+    return {};
+  }
+}
+
 export const Sidebar = memo(function Sidebar({
   home,
   mode,
@@ -75,14 +94,31 @@ export const Sidebar = memo(function Sidebar({
   const [searchOpen, setSearchOpen] = useState(false);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [query, setQuery] = useState('');
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsedProjects);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_STORAGE_KEY, JSON.stringify(collapsed));
+    } catch {
+      // Ignore storage quota or private-mode failures.
+    }
+  }, [collapsed]);
 
   const normalizedQuery = query.trim().toLowerCase();
   const canAddProject = home.manage || Boolean(home.projectCreationRoot);
   const projectAction = home.manage ? 'プロジェクトを追加・管理' : 'プロジェクトフォルダを開く';
+  const hasExpandedProject = home.projects.some(proj => !collapsed[proj.id]);
 
   const toggleProject = (id: string) => {
     setCollapsed(prev => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const collapseAllProjects = () => {
+    setCollapsed(prev => {
+      const next = { ...prev };
+      for (const proj of home.projects) next[proj.id] = true;
+      return next;
+    });
   };
 
   const renderThreadRow = (session: SessionSummary, showActions = true) => {
@@ -326,6 +362,16 @@ export const Sidebar = memo(function Sidebar({
             <div className="ag-section-head">
               <span className="ag-section-label">Projects</span>
               <div className="ag-section-actions">
+                <button
+                  type="button"
+                  className="ag-icon-btn"
+                  onClick={collapseAllProjects}
+                  disabled={!hasExpandedProject || Boolean(normalizedQuery)}
+                  title="すべてのフォルダを閉じる"
+                  aria-label="すべてのフォルダを閉じる"
+                >
+                  <ChevronsDownUp size={14} />
+                </button>
                 <button
                   type="button"
                   className={`ag-icon-btn${showArchived ? ' is-active' : ''}`}

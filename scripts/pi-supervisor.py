@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 
 
 def report(state, **fields):
@@ -30,6 +31,95 @@ def configure_cargo_target(env, home):
     except OSError:
         return
     env["CARGO_TARGET_DIR"] = target
+
+
+def reap_children():
+    while True:
+        try:
+            pid, _ = os.waitpid(-1, os.WNOHANG)
+        except OSError as error:
+            if error.errno == errno.EINTR:
+                continue
+            if error.errno == errno.ECHILD:
+                return True
+            raise
+        if pid == 0:
+            return False
+
+
+def wait_for_reap(timeout_sec):
+    if reap_children():
+        return True
+    deadline = time.monotonic() + timeout_sec
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(remaining, 0.05))
+        if reap_children():
+            return True
+
+
+def collect_descendants(root_pid):
+    children_by_ppid = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return []
+    for name in entries:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat", "r", encoding="utf-8", errors="replace") as fh:
+                stat = fh.read()
+        except OSError:
+            continue
+        rparen = stat.rfind(")")
+        if rparen < 0:
+            continue
+        parts = stat[rparen + 1 :].split()
+        if len(parts) < 2:
+            continue
+        try:
+            ppid = int(parts[1])
+            pid = int(name)
+        except ValueError:
+            continue
+        children_by_ppid.setdefault(ppid, []).append(pid)
+
+    descendants = []
+    visited = {root_pid}
+    queue = [root_pid]
+    while queue:
+        parent = queue.pop(0)
+        for child in children_by_ppid.get(parent, ()):
+            if child not in visited:
+                visited.add(child)
+                descendants.append(child)
+                queue.append(child)
+    return descendants
+
+
+def signal_descendants(root_pid, sig):
+    for pid in collect_descendants(root_pid):
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def drain_descendants():
+    if wait_for_reap(0.5):
+        return True
+    self_pid = os.getpid()
+    signal_descendants(self_pid, signal.SIGTERM)
+    if wait_for_reap(3.0):
+        return True
+    signal_descendants(self_pid, signal.SIGKILL)
+    if wait_for_reap(5.0):
+        return True
+    signal_descendants(self_pid, signal.SIGKILL)
+    return wait_for_reap(0.2)
 
 
 def main():
@@ -63,14 +153,8 @@ def main():
         status = child.wait()
         code = status if status >= 0 else 128 - status
         report("pi_exited", code=code)
-        while True:
-            try:
-                os.waitpid(-1, 0)
-            except OSError as error:
-                if error.errno != errno.ECHILD:
-                    raise
-                break
-        report("drained")
+        if drain_descendants():
+            report("drained")
         return code
 
 

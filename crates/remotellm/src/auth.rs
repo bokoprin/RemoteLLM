@@ -81,7 +81,8 @@ pub fn clean_text(value: Option<&str>, limit: usize) -> Result<String, Problem> 
     let Some(v) = value else {
         return Err(Problem::bad_request("入力文字数または内容が無効です。"));
     };
-    if v.len() > limit || v.contains('\0') {
+    // Browser input limits and the JavaScript API count UTF-16 code units.
+    if v.encode_utf16().count() > limit || v.contains('\0') {
         return Err(Problem::bad_request("入力文字数または内容が無効です。"));
     }
     let trimmed = v.trim();

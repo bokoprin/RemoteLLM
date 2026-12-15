@@ -566,6 +566,36 @@ async fn test_04_and_05_security_proxy_funnel_origin_symlink_revocation() {
 }
 
 #[tokio::test]
+async fn japanese_conversation_uses_browser_character_limits() {
+    let app = Fixture::start(
+        Role::Dev,
+        None,
+        None,
+        AppOptions {
+            launcher: Some(FakeLauncher::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let folder = safe_directory(&app.dir.path().to_string_lossy()).unwrap();
+    let project = register_project(&app.state.store, &folder, &folder, "work").unwrap();
+    let (_, browser) = app
+        .login("Phone", DeviceScopes { manage: false, control: true, wake: false, projects: Some(json!([project])) })
+        .await;
+
+    for (title, expected) in [
+        (format!("{}…", "あ".repeat(48)), 201),
+        (format!("{}😀", "あ".repeat(118)), 201),
+        (format!("{}😀", "あ".repeat(119)), 400),
+    ] {
+        let (status, body) = app
+            .post("/api/session", &browser, cmd(json!({ "project": project, "title": title })), &[])
+            .await;
+        assert_eq!(status, expected, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn test_06_multi_device_serialize_dialog_stop_recover() {
     let launcher = FakeLauncher::new();
     let app = Fixture::start(

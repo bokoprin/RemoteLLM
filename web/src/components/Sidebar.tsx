@@ -6,6 +6,7 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronsDownUp,
+  ChevronsUpDown,
   Folder,
   FolderOpen,
   FolderPlus,
@@ -50,6 +51,16 @@ interface SidebarProps {
 }
 
 const COLLAPSED_STORAGE_KEY = 'ag-project-collapsed';
+const RECENT_PROJECT_STORAGE_KEY = 'ag-recent-project';
+
+function loadRecentProject(): string | null {
+  try {
+    const raw = localStorage.getItem(RECENT_PROJECT_STORAGE_KEY);
+    return raw ? raw : null;
+  } catch {
+    return null;
+  }
+}
 
 function loadCollapsedProjects(): Record<string, boolean> {
   try {
@@ -95,6 +106,7 @@ export const Sidebar = memo(function Sidebar({
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [query, setQuery] = useState('');
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>(loadCollapsedProjects);
+  const [recentProjectId, setRecentProjectId] = useState<string | null>(() => activeProjectId ?? loadRecentProject());
 
   useEffect(() => {
     try {
@@ -104,19 +116,37 @@ export const Sidebar = memo(function Sidebar({
     }
   }, [collapsed]);
 
+  useEffect(() => {
+    if (activeProjectId) setRecentProjectId(activeProjectId);
+  }, [activeProjectId]);
+
+  useEffect(() => {
+    try {
+      if (recentProjectId) localStorage.setItem(RECENT_PROJECT_STORAGE_KEY, recentProjectId);
+      else localStorage.removeItem(RECENT_PROJECT_STORAGE_KEY);
+    } catch {
+      // Ignore storage quota or private-mode failures.
+    }
+  }, [recentProjectId]);
+
   const normalizedQuery = query.trim().toLowerCase();
   const canAddProject = home.manage || Boolean(home.projectCreationRoot);
   const projectAction = home.manage ? 'プロジェクトを追加・管理' : 'プロジェクトフォルダを開く';
   const hasExpandedProject = home.projects.some(proj => !collapsed[proj.id]);
 
+  const markRecentProject = (projectId: string | null | undefined) => {
+    if (projectId) setRecentProjectId(projectId);
+  };
+
   const toggleProject = (id: string) => {
     setCollapsed(prev => ({ ...prev, [id]: !prev[id] }));
   };
 
-  const collapseAllProjects = () => {
+  const toggleAllProjects = () => {
+    const shouldCollapse = hasExpandedProject;
     setCollapsed(prev => {
       const next = { ...prev };
-      for (const proj of home.projects) next[proj.id] = true;
+      for (const proj of home.projects) next[proj.id] = shouldCollapse;
       return next;
     });
   };
@@ -130,7 +160,10 @@ export const Sidebar = memo(function Sidebar({
           type="button"
           className="ag-thread-item"
           aria-current={isActive ? 'true' : undefined}
-          onClick={() => onSelectSession(session)}
+          onClick={() => {
+            markRecentProject(session.project);
+            onSelectSession(session);
+          }}
         >
           <span className="ag-thread-title-wrap">
             {isBusy && <span className="ag-thread-pulse" title={SESSION_STATES[session.state]} />}
@@ -365,12 +398,12 @@ export const Sidebar = memo(function Sidebar({
                 <button
                   type="button"
                   className="ag-icon-btn"
-                  onClick={collapseAllProjects}
-                  disabled={!hasExpandedProject || Boolean(normalizedQuery)}
-                  title="すべてのフォルダを閉じる"
-                  aria-label="すべてのフォルダを閉じる"
+                  onClick={toggleAllProjects}
+                  disabled={home.projects.length === 0 || Boolean(normalizedQuery)}
+                  title={hasExpandedProject ? 'すべてのフォルダを閉じる' : 'すべてのフォルダを開く'}
+                  aria-label={hasExpandedProject ? 'すべてのフォルダを閉じる' : 'すべてのフォルダを開く'}
                 >
-                  <ChevronsDownUp size={14} />
+                  {hasExpandedProject ? <ChevronsDownUp size={14} /> : <ChevronsUpDown size={14} />}
                 </button>
                 <button
                   type="button"
@@ -425,16 +458,22 @@ export const Sidebar = memo(function Sidebar({
                   }
                   const isCollapsed = Boolean(collapsed[proj.id]) && !normalizedQuery;
                   const isSelectedProj = proj.id === activeProjectId;
+                  const isRecentProj = proj.id === recentProjectId;
 
                   return (
                     <div key={proj.id} className="ag-project-node">
-                      <div className={`ag-project-row${isSelectedProj && !activeSessionId ? ' is-selected' : ''}`}>
+                      <div
+                        className={`ag-project-row${isSelectedProj && !activeSessionId ? ' is-selected' : ''}${
+                          isRecentProj ? ' is-recent' : ''
+                        }`}
+                      >
                         <button
                           type="button"
                           className="ag-project-toggle"
                           onClick={() => {
                             toggleProject(proj.id);
                             onSelectProject(proj.id);
+                            markRecentProject(proj.id);
                           }}
                           title={proj.path}
                         >
@@ -450,7 +489,10 @@ export const Sidebar = memo(function Sidebar({
                           <button
                             type="button"
                             className="ag-icon-btn ag-project-add"
-                            onClick={() => onNewConversation(proj.id)}
+                            onClick={() => {
+                              markRecentProject(proj.id);
+                              onNewConversation(proj.id);
+                            }}
                             title={`${proj.name} で新規会話`}
                             aria-label={`${proj.name} で新規会話`}
                           >

@@ -30,6 +30,10 @@ export interface ModelOption {
   id: string;
   name: string;
   supportsImage: boolean;
+  baseUrl?: string;
+  contextWindow?: number | null;
+  maxTokens?: number | null;
+  reasoning?: boolean;
 }
 
 export interface ImageAttachment {

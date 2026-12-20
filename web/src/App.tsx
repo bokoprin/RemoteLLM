@@ -30,6 +30,7 @@ const PowerView = lazy(() => import('./components/AuthPowerViews').then(m => ({ 
 const ManageProjectModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ManageProjectModal })));
 const SessionSettingsModal = lazy(() => import('./components/Modals').then(m => ({ default: m.SessionSettingsModal })));
 const PresetModal = lazy(() => import('./components/Modals').then(m => ({ default: m.PresetModal })));
+const ModelsModal = lazy(() => import('./components/Modals').then(m => ({ default: m.ModelsModal })));
 const GpuPowerModal = lazy(() => import('./components/Modals').then(m => ({ default: m.GpuPowerModal })));
 const DeviceSettingsModal = lazy(() => import('./components/Modals').then(m => ({ default: m.DeviceSettingsModal })));
 
@@ -63,6 +64,7 @@ export function App() {
   const [manageOpen, setManageOpen] = useState(false);
   const [sessionModalOpen, setSessionModalOpen] = useState(false);
   const [presetModalOpen, setPresetModalOpen] = useState(false);
+  const [modelsModalOpen, setModelsModalOpen] = useState(false);
   const [gpuModalOpen, setGpuModalOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
 
@@ -98,7 +100,12 @@ export function App() {
     setHome(data);
     setSignedOut(false);
     if (data.role === 'dev') {
-      setSelectedModel(prev => prev ?? (data.models?.[0] ? { provider: data.models[0].provider, id: data.models[0].id } : null));
+      setSelectedModel(prev => {
+        if (prev && data.models?.some(m => m.provider === prev.provider && m.id === prev.id)) {
+          return prev;
+        }
+        return data.models?.[0] ? { provider: data.models[0].provider, id: data.models[0].id } : null;
+      });
       setActiveProjectId(prev => {
         if (prev && data.projects.some(p => p.id === prev)) return prev;
         return data.projects[0]?.id ?? null;
@@ -334,7 +341,25 @@ export function App() {
             }
             onOpenSettings={() => setSettingsOpen(true)}
           />
-          {gpuModalOpen && (
+          {modelsModalOpen && (
+          <ModelsModal
+            open
+            models={models}
+            onClose={() => setModelsModalOpen(false)}
+            onAdd={async spec => {
+              await api('/api/models', { action: 'add', ...spec });
+              await refreshHome(true);
+              showNotice(`モデル「${spec.name}」を追加しました。`);
+            }}
+            onRemove={async (provider, id) => {
+              await api('/api/models', { action: 'remove', provider, id });
+              await refreshHome(true);
+              showNotice('モデルを削除しました。');
+            }}
+          />
+        )}
+
+        {gpuModalOpen && (
             <GpuPowerModal
               open={gpuModalOpen}
               power={home.power}
@@ -556,17 +581,38 @@ export function App() {
                 </button>
               </>
             )}
-            {home.power && (
-              <button
-                type="button"
-                className="ag-icon-btn"
-                onClick={() => setGpuModalOpen(true)}
-                title="GPU サーバー電源・状態"
-                aria-label="GPU サーバー電源・状態"
-              >
-                <Power size={15} />
-              </button>
-            )}
+            {home.power && (() => {
+              const phase = home.power.phase;
+              const powerCls =
+                phase === 'ready'
+                  ? 'is-power-ready'
+                  : ['accepted', 'wol_sent', 'boot_wait', 'preparing', 'stopping'].includes(phase)
+                    ? 'is-power-booting'
+                    : ['failed', 'auth_failed', 'model_missing', 'inference_failed', 'timeout', 'interrupted'].includes(phase)
+                      ? 'is-power-error'
+                      : 'is-power-off';
+              const powerLabel =
+                phase === 'ready'
+                  ? 'GPU サーバー: 推論可能'
+                  : phase === 'stopping'
+                    ? 'GPU サーバー: 停止処理中'
+                    : powerCls === 'is-power-booting'
+                      ? 'GPU サーバー: 起動中 / 準備中'
+                      : powerCls === 'is-power-error'
+                        ? 'GPU サーバー: エラー'
+                        : 'GPU サーバー: 電源 OFF / 未到達';
+              return (
+                <button
+                  type="button"
+                  className={`ag-icon-btn ag-power-btn ${powerCls}`}
+                  onClick={() => setGpuModalOpen(true)}
+                  title={`${powerLabel}（クリックで詳細・操作）`}
+                  aria-label={powerLabel}
+                >
+                  <Power size={15} />
+                </button>
+              );
+            })()}
             <button
               type="button"
               className="ag-icon-btn"
@@ -611,6 +657,7 @@ export function App() {
                       selectedProvider={welcomeProvider}
                       selectedModelId={welcomeModelId}
                       onChangeModel={(provider, id) => setSelectedModel({ provider, id })}
+                      onManageModels={() => setModelsModalOpen(true)}
                       webSearch={welcomeWebSearch}
                       onToggleWebSearch={() => setWelcomeWebSearch(v => !v)}
                       hasSystemPrompt={Boolean(welcomeSystemPrompt.trim())}
@@ -751,6 +798,7 @@ export function App() {
                     }}
                     hasSystemPrompt={Boolean(activeSession.systemPrompt?.trim())}
                     onOpenPresets={() => setPresetModalOpen(true)}
+                    onManageModels={home.control ? () => setModelsModalOpen(true) : undefined}
                     onChangeModel={(provider, model) => {
                       void runAction(async () => {
                         await sendMutation(`/api/session/${activeSession.id}/metadata`, {
@@ -908,6 +956,24 @@ export function App() {
                 await sendMutation('/api/presets', { presets: next });
                 await refreshHome(true);
               });
+            }}
+          />
+        )}
+
+        {modelsModalOpen && (
+          <ModelsModal
+            open
+            models={models}
+            onClose={() => setModelsModalOpen(false)}
+            onAdd={async spec => {
+              await api('/api/models', { action: 'add', ...spec });
+              await refreshHome(true);
+              showNotice(`モデル「${spec.name}」を追加しました。`);
+            }}
+            onRemove={async (provider, id) => {
+              await api('/api/models', { action: 'remove', provider, id });
+              await refreshHome(true);
+              showNotice('モデルを削除しました。');
             }}
           />
         )}

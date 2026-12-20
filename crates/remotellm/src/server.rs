@@ -1,7 +1,10 @@
 use crate::auth::{parse_credential, RateLimiter};
 use crate::config::{Config, Role};
 use crate::error::Problem;
-use crate::pi::{list_models, DefaultPiLauncher, ModelInfo, PiLauncher};
+use crate::pi::{
+    list_models, parse_models_json, read_models_json, write_models_json, DefaultPiLauncher,
+    ModelInfo, PiLauncher,
+};
 use crate::power::{DefaultPowerBackend, Power, PowerBackend};
 use crate::push::Push;
 use crate::routes;
@@ -181,6 +184,43 @@ impl AppState {
         self.models.lock().clone()
     }
 
+    pub async fn mutate_models<F>(&self, f: F) -> Result<Vec<ModelInfo>, Problem>
+    where
+        F: FnOnce(&mut serde_json::Value) -> Result<(), String>,
+    {
+        let pi = self
+            .config
+            .pi
+            .as_ref()
+            .ok_or_else(|| Problem::not_found("Pi 設定がありません。"))?;
+        let mut loaded = self.models_loaded.lock().await;
+        let raw = read_models_json(pi)
+            .await
+            .map_err(|e| Problem::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let mut doc = if raw.trim().is_empty() {
+            serde_json::json!({ "providers": {} })
+        } else {
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|_| {
+                Problem::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "既存の models.json の解析に失敗しました。",
+                )
+            })?
+        };
+        f(&mut doc).map_err(Problem::bad_request)?;
+        let serialized = serde_json::to_string_pretty(&doc).map_err(|_| {
+            Problem::new(StatusCode::INTERNAL_SERVER_ERROR, "JSON 生成に失敗しました。")
+        })?;
+        write_models_json(pi, &(serialized.clone() + "\n"))
+            .await
+            .map_err(|e| Problem::new(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        let list = parse_models_json(&serialized, pi);
+        *self.models.lock() = list.clone();
+        *loaded = true;
+        self.store.bump_version();
+        Ok(list)
+    }
+
     pub fn creation_root(&self, device: &Device) -> Option<PathBuf> {
         if device.scopes.control && device.scopes.has_all_projects() {
             self.config.remote_project_root.clone()
@@ -295,6 +335,10 @@ pub fn create_router(state: Arc<AppState>) -> Router {
         .route("/api/project/{action}", post(routes::projects::api_project_action))
         .route("/api/project/{id}/{action}", get(routes::projects::api_project_files))
         .route("/api/presets", post(routes::sessions::api_presets_post))
+        .route(
+            "/api/models",
+            get(routes::sessions::api_models_get).post(routes::sessions::api_models_post),
+        )
         .route("/api/session", post(routes::sessions::api_session_create))
         .route(
             "/api/session/{id}/{action}",

@@ -26,6 +26,25 @@ pub struct ModelInfo {
     pub name: String,
     pub base_url: String,
     pub supports_image: bool,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewModelSpec {
+    pub provider: String,
+    pub id: String,
+    pub name: String,
+    pub base_url: String,
+    pub api_key: String,
+    pub context_window: u64,
+    pub max_tokens: u64,
+    pub supports_image: bool,
+    pub reasoning: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -211,16 +230,15 @@ pub async fn check_lease(config: &PiConfig, data: &Path, session_id: &str) -> Re
     Ok(())
 }
 
-pub async fn list_models(config: &PiConfig) -> Vec<ModelInfo> {
-    let fallback = vec![ModelInfo {
-        provider: config.provider.clone(),
-        id: config.model.clone(),
-        name: config.model.clone(),
-        base_url: config.base_url.clone(),
-        supports_image: true,
-    }];
+fn models_json_local_path() -> PathBuf {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_default();
+    PathBuf::from(home).join(".pi").join("agent").join("models.json")
+}
 
-    let raw = if config.mode == "wsl" {
+pub async fn read_models_json(config: &PiConfig) -> Result<String, String> {
+    if config.mode == "wsl" {
         let mut cmd = Command::new("wsl.exe");
         cmd.args(wsl_prefix(config)).args([
             "--exec",
@@ -228,24 +246,89 @@ pub async fn list_models(config: &PiConfig) -> Vec<ModelInfo> {
             "-c",
             "cat \"$HOME/.pi/agent/models.json\" 2>/dev/null || true",
         ]);
-        tokio::time::timeout(Duration::from_secs(8), cmd.output())
+        let out = tokio::time::timeout(Duration::from_secs(8), cmd.output())
             .await
-            .ok()
-            .and_then(|r| r.ok())
-            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-            .unwrap_or_default()
+            .map_err(|_| "models.json の読み込みがタイムアウトしました。".to_string())?
+            .map_err(|e| format!("models.json を読み込めませんでした: {e}"))?;
+        if !out.status.success() {
+            return Err("models.json の読み込みに失敗しました。".to_string());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).to_string())
     } else {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        let file = PathBuf::from(home).join(".pi").join("agent").join("models.json");
-        fs::read_to_string(file).unwrap_or_default()
-    };
+        match fs::read_to_string(models_json_local_path()) {
+            Ok(s) => Ok(s),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(format!("models.json を読み込めませんでした: {e}")),
+        }
+    }
+}
+
+pub async fn write_models_json(config: &PiConfig, content: &str) -> Result<(), String> {
+    if config.mode == "wsl" {
+        let mut cmd = Command::new("wsl.exe");
+        cmd.args(wsl_prefix(config))
+            .args([
+                "--exec",
+                "/bin/sh",
+                "-c",
+                "set -e; mkdir -p \"$HOME/.pi/agent\"; tmp=\"$HOME/.pi/agent/models.json.tmp.$$\"; cat > \"$tmp\"; chmod 600 \"$tmp\"; mv \"$tmp\" \"$HOME/.pi/agent/models.json\"",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("models.json の書き込みプロセスを起動できませんでした: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(content.as_bytes())
+                .await
+                .map_err(|e| format!("models.json の書き込みに失敗しました: {e}"))?;
+            stdin
+                .shutdown()
+                .await
+                .map_err(|e| format!("models.json の書き込み完了に失敗しました: {e}"))?;
+        }
+        let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .map_err(|_| "models.json の書き込みがタイムアウトしました。".to_string())?
+            .map_err(|e| format!("models.json の書き込み待機に失敗しました: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("models.json の保存に失敗しました: {}", err.trim()));
+        }
+        Ok(())
+    } else {
+        let path = models_json_local_path();
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("ディレクトリを作成できませんでした: {e}"))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, content.as_bytes())
+            .map_err(|e| format!("一時ファイルの書き込みに失敗しました: {e}"))?;
+        fs::rename(&tmp, &path)
+            .map_err(|e| format!("models.json の置換に失敗しました: {e}"))?;
+        Ok(())
+    }
+}
+
+pub fn parse_models_json(raw: &str, config: &PiConfig) -> Vec<ModelInfo> {
+    let fallback = vec![ModelInfo {
+        provider: config.provider.clone(),
+        id: config.model.clone(),
+        name: config.model.clone(),
+        base_url: config.base_url.clone(),
+        supports_image: true,
+        context_window: None,
+        max_tokens: None,
+        reasoning: false,
+    }];
 
     if raw.trim().is_empty() {
         return fallback;
     }
-    let Ok(parsed) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
         return fallback;
     };
     let Some(providers) = parsed.get("providers").and_then(|v| v.as_object()) else {
@@ -274,25 +357,169 @@ pub async fn list_models(config: &PiConfig) -> Vec<ModelInfo> {
                 .and_then(|v| v.as_array())
                 .map(|arr| arr.iter().any(|x| x.as_str() == Some("image")))
                 .unwrap_or(true);
+            let context_window = m.get("contextWindow").and_then(|v| v.as_u64());
+            let max_tokens = m.get("maxTokens").and_then(|v| v.as_u64());
+            let reasoning = m.get("reasoning").and_then(|v| v.as_bool()).unwrap_or(false);
             list.push(ModelInfo {
                 provider: provider.clone(),
                 id: id.to_string(),
                 name: name.to_string(),
                 base_url: base_url.to_string(),
                 supports_image,
+                context_window,
+                max_tokens,
+                reasoning,
             });
         }
     }
     if list.is_empty() {
         return fallback;
     }
-    if !list
-        .iter()
-        .any(|m| m.provider == config.provider && m.id == config.model)
-    {
-        list.insert(0, fallback[0].clone());
-    }
     list
+}
+
+pub fn apply_add_model(doc: &mut Value, spec: &NewModelSpec) -> Result<(), String> {
+    if !doc.is_object() {
+        *doc = json!({ "providers": {} });
+    }
+    let root = doc.as_object_mut().unwrap();
+    if !root.get("providers").map(|v| v.is_object()).unwrap_or(false) {
+        root.insert("providers".to_string(), json!({}));
+    }
+    let providers = root.get_mut("providers").unwrap().as_object_mut().unwrap();
+
+    let input = if spec.supports_image {
+        json!(["text", "image"])
+    } else {
+        json!(["text"])
+    };
+    let mut model_obj = json!({
+        "id": spec.id,
+        "name": spec.name,
+        "reasoning": spec.reasoning,
+        "input": input,
+        "contextWindow": spec.context_window,
+        "maxTokens": spec.max_tokens,
+        "compat": {
+            "supportsStore": false,
+            "supportsDeveloperRole": false,
+            "supportsReasoningEffort": spec.reasoning,
+            "maxTokensField": "max_tokens"
+        }
+    });
+    if spec.reasoning {
+        model_obj.as_object_mut().unwrap().insert(
+            "thinkingLevelMap".to_string(),
+            json!({
+                "off": "none",
+                "minimal": null,
+                "low": "low",
+                "medium": null,
+                "high": "high",
+                "xhigh": "xhigh",
+                "max": "max"
+            }),
+        );
+    }
+
+    if let Some(existing) = providers.get_mut(&spec.provider) {
+        let Some(pobj) = existing.as_object_mut() else {
+            return Err("既存プロバイダの形式が不正です。".to_string());
+        };
+        let existing_url = pobj.get("baseUrl").and_then(|v| v.as_str()).unwrap_or("");
+        let existing_models_len = pobj
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|a| a.len())
+            .unwrap_or(0);
+        let replacing_same_id = pobj
+            .get("models")
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().any(|m| m.get("id").and_then(|v| v.as_str()) == Some(&spec.id)))
+            .unwrap_or(false);
+        if !existing_url.is_empty()
+            && existing_url != spec.base_url
+            && (existing_models_len > 1 || (existing_models_len == 1 && !replacing_same_id))
+        {
+            return Err(format!(
+                "プロバイダ \"{}\" は別の Base URL ({}) を使用中です。別のプロバイダ名を指定してください。",
+                spec.provider, existing_url
+            ));
+        }
+        pobj.insert("baseUrl".to_string(), Value::String(spec.base_url.clone()));
+        if !spec.api_key.is_empty() {
+            pobj.insert("apiKey".to_string(), Value::String(spec.api_key.clone()));
+        } else if !pobj.contains_key("apiKey") {
+            pobj.insert("apiKey".to_string(), Value::String("dummy".to_string()));
+        }
+        if !pobj.contains_key("api") {
+            pobj.insert(
+                "api".to_string(),
+                Value::String("openai-completions".to_string()),
+            );
+        }
+        if !pobj.get("models").map(|v| v.is_array()).unwrap_or(false) {
+            pobj.insert("models".to_string(), json!([]));
+        }
+        let models = pobj.get_mut("models").unwrap().as_array_mut().unwrap();
+        if let Some(slot) = models
+            .iter_mut()
+            .find(|m| m.get("id").and_then(|v| v.as_str()) == Some(&spec.id))
+        {
+            *slot = model_obj;
+        } else {
+            models.push(model_obj);
+        }
+    } else {
+        let api_key = if spec.api_key.is_empty() {
+            "dummy"
+        } else {
+            spec.api_key.as_str()
+        };
+        providers.insert(
+            spec.provider.clone(),
+            json!({
+                "baseUrl": spec.base_url,
+                "api": "openai-completions",
+                "apiKey": api_key,
+                "models": [model_obj]
+            }),
+        );
+    }
+    Ok(())
+}
+
+pub fn apply_remove_model(doc: &mut Value, provider: &str, id: &str) -> Result<(), String> {
+    let Some(providers) = doc.get_mut("providers").and_then(|v| v.as_object_mut()) else {
+        return Err("指定されたモデルが見つかりません。".to_string());
+    };
+    let total_models: usize = providers
+        .values()
+        .filter_map(|p| p.get("models").and_then(|v| v.as_array()).map(|a| a.len()))
+        .sum();
+    if total_models <= 1 {
+        return Err("最後の1件のモデルは削除できません。".to_string());
+    }
+    let Some(pobj) = providers.get_mut(provider).and_then(|v| v.as_object_mut()) else {
+        return Err("指定されたプロバイダが見つかりません。".to_string());
+    };
+    let Some(models) = pobj.get_mut("models").and_then(|v| v.as_array_mut()) else {
+        return Err("指定されたモデルが見つかりません。".to_string());
+    };
+    let before = models.len();
+    models.retain(|m| m.get("id").and_then(|v| v.as_str()) != Some(id));
+    if models.len() == before {
+        return Err("指定されたモデルが見つかりません。".to_string());
+    }
+    if models.is_empty() {
+        providers.remove(provider);
+    }
+    Ok(())
+}
+
+pub async fn list_models(config: &PiConfig) -> Vec<ModelInfo> {
+    let raw = read_models_json(config).await.unwrap_or_default();
+    parse_models_json(&raw, config)
 }
 
 async fn summarize_title_impl(

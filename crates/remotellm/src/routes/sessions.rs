@@ -1,7 +1,7 @@
 use crate::auth::clean_text;
 use crate::config::Role;
 use crate::error::{apply_security_headers, json_response, Problem};
-use crate::pi::check_lease;
+use crate::pi::{apply_add_model, apply_remove_model, check_lease, ModelInfo, NewModelSpec};
 use crate::projects::review;
 use crate::routes::{add_hsts, read_json};
 use crate::server::AppState;
@@ -127,8 +127,8 @@ pub async fn api_home(
     let models: Vec<Value> = state
         .get_models()
         .await
-        .into_iter()
-        .map(|m| json!({ "provider": m.provider, "id": m.id, "name": m.name, "supportsImage": m.supports_image }))
+        .iter()
+        .map(model_to_json)
         .collect();
     let presets = state.store.setting("presets").unwrap_or_else(default_presets);
     let push_status = state.push.as_ref().map(|p| p.status(&device));
@@ -156,6 +156,161 @@ pub async fn api_home(
     if let Some(tag) = etag {
         res.headers_mut().insert(header::ETAG, HeaderValue::from_str(&tag).unwrap());
     }
+    add_hsts(&state, &origin, &mut res);
+    Ok(res)
+}
+
+fn model_to_json(m: &ModelInfo) -> Value {
+    json!({
+        "provider": m.provider,
+        "id": m.id,
+        "name": m.name,
+        "baseUrl": m.base_url,
+        "supportsImage": m.supports_image,
+        "contextWindow": m.context_window,
+        "maxTokens": m.max_tokens,
+        "reasoning": m.reasoning,
+    })
+}
+
+fn validate_provider_id(raw: Option<&str>) -> Result<String, Problem> {
+    let s = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .ok_or_else(|| Problem::bad_request("プロバイダ名が無効です（1〜64文字）。"))?;
+    let mut chars = s.chars();
+    let first_ok = chars
+        .next()
+        .map(|c| c.is_ascii_alphanumeric())
+        .unwrap_or(false);
+    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
+    if !first_ok || !rest_ok {
+        return Err(Problem::bad_request(
+            "プロバイダ名は英数字で始まり、英数字と . _ - のみ使用できます。",
+        ));
+    }
+    Ok(s.to_string())
+}
+
+fn validate_base_url(raw: Option<&str>) -> Result<String, Problem> {
+    let s = raw
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 300)
+        .ok_or_else(|| Problem::bad_request("Base URL が無効です。"))?;
+    let parsed = url::Url::parse(s)
+        .map_err(|_| Problem::bad_request("Base URL の形式が正しくありません。"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(Problem::bad_request(
+            "Base URL は http:// または https:// で始まる必要があります。",
+        ));
+    }
+    Ok(s.trim_end_matches('/').to_string())
+}
+
+pub async fn api_models_get(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+) -> Result<Response, Problem> {
+    let (origin, _) = state.validate_request(&method, &uri, &headers)?;
+    let _ = state.require_auth(&headers)?;
+    let models: Vec<Value> = state
+        .get_models()
+        .await
+        .iter()
+        .map(model_to_json)
+        .collect();
+    let mut res = json_response(StatusCode::OK, json!({ "models": models }));
+    add_hsts(&state, &origin, &mut res);
+    Ok(res)
+}
+
+pub async fn api_models_post(
+    State(state): State<Arc<AppState>>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Result<Response, Problem> {
+    let (origin, _) = state.validate_request(&method, &uri, &headers)?;
+    let (_, device) = state.require_auth(&headers)?;
+    if !device.scopes.control {
+        return Err(Problem::forbidden("実行操作の権限がありません。"));
+    }
+    let data = read_json(&headers, body)?;
+    let action = data.get("action").and_then(|v| v.as_str()).unwrap_or("");
+    let updated = match action {
+        "add" => {
+            let provider = validate_provider_id(data.get("provider").and_then(|v| v.as_str()))?;
+            let id = clean_text(data.get("id").and_then(|v| v.as_str()), 200)?;
+            let name = clean_text(data.get("name").and_then(|v| v.as_str()), 120)?;
+            let base_url = validate_base_url(data.get("baseUrl").and_then(|v| v.as_str()))?;
+            let api_key = match data.get("apiKey").and_then(|v| v.as_str()) {
+                Some(s) => {
+                    let t = s.trim();
+                    if t.len() > 500 || t.contains('\0') || t.contains('\n') || t.contains('\r') {
+                        return Err(Problem::bad_request("API Key の形式が不正です。"));
+                    }
+                    t.to_string()
+                }
+                None => String::new(),
+            };
+            let context_window = data
+                .get("contextWindow")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(131_072);
+            if !(1_024..=2_000_000).contains(&context_window) {
+                return Err(Problem::bad_request(
+                    "コンテキスト長は 1,024〜2,000,000 の範囲で指定してください。",
+                ));
+            }
+            let max_tokens = data
+                .get("maxTokens")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(16_384);
+            if !(256..=262_144).contains(&max_tokens) || max_tokens >= context_window {
+                return Err(Problem::bad_request(
+                    "最大出力トークン数は 256〜262,144 かつコンテキスト長未満で指定してください。",
+                ));
+            }
+            let supports_image = data
+                .get("supportsImage")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let reasoning = data
+                .get("reasoning")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let spec = NewModelSpec {
+                provider,
+                id,
+                name,
+                base_url,
+                api_key,
+                context_window,
+                max_tokens,
+                supports_image,
+                reasoning,
+            };
+            state
+                .mutate_models(|doc| apply_add_model(doc, &spec))
+                .await?
+        }
+        "remove" => {
+            let provider = validate_provider_id(data.get("provider").and_then(|v| v.as_str()))?;
+            let id = clean_text(data.get("id").and_then(|v| v.as_str()), 200)?;
+            state
+                .mutate_models(|doc| apply_remove_model(doc, &provider, &id))
+                .await?
+        }
+        _ => return Err(Problem::bad_request("無効なモデル操作です。")),
+    };
+    let models: Vec<Value> = updated.iter().map(model_to_json).collect();
+    let mut res = json_response(
+        StatusCode::OK,
+        json!({ "delivery": "accepted", "models": models }),
+    );
     add_hsts(&state, &origin, &mut res);
     Ok(res)
 }

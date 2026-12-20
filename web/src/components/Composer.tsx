@@ -1,5 +1,5 @@
 import React, { memo, useRef } from 'react';
-import { ArrowUp, Cpu, Globe, ImagePlus, Plus, Sparkles, Square, X } from 'lucide-react';
+import { ArrowUp, Cpu, Globe, ImagePlus, Plus, SlidersHorizontal, Sparkles, Square, X } from 'lucide-react';
 import { DISPATCH_TIMING } from '../api';
 import type { DispatchMode, ImageAttachment, ModelOption, SessionStats } from '../types';
 
@@ -18,6 +18,7 @@ interface ComposerProps {
   selectedProvider: string;
   selectedModelId: string;
   onChangeModel?: (provider: string, modelId: string) => void;
+  onManageModels?: () => void;
   modelLocked?: boolean;
   webSearch: boolean;
   onToggleWebSearch?: () => void;
@@ -49,6 +50,7 @@ export const Composer = memo(function Composer({
   selectedProvider,
   selectedModelId,
   onChangeModel,
+  onManageModels,
   modelLocked,
   webSearch,
   onToggleWebSearch,
@@ -190,34 +192,60 @@ export const Composer = memo(function Composer({
             </button>
           )}
 
-          {models.length > 1 && onChangeModel ? (
-            <label className="ag-model-select-wrap">
-              <Cpu size={13} />
-              <select
-                className="ag-model-select"
-                value={`${selectedProvider}::${selectedModelId}`}
-                disabled={modelLocked}
-                onChange={e => {
-                  const idx = e.target.value.indexOf('::');
-                  if (idx !== -1) {
-                    onChangeModel(e.target.value.slice(0, idx), e.target.value.slice(idx + 2));
-                  }
-                }}
-                aria-label="使用モデル"
-                title={modelLocked ? '実行中はモデルを変更できません' : '使用モデルを切り替え'}
-              >
-                {models.map(m => (
-                  <option key={`${m.provider}::${m.id}`} value={`${m.provider}::${m.id}`}>
-                    {m.name}
-                  </option>
-                ))}
-              </select>
-            </label>
+          {models.length > 0 && onChangeModel ? (
+            <div className="ag-model-control">
+              <label className="ag-model-select-wrap">
+                <Cpu size={13} />
+                <select
+                  className="ag-model-select"
+                  value={`${selectedProvider}::${selectedModelId}`}
+                  disabled={modelLocked}
+                  onChange={e => {
+                    const idx = e.target.value.indexOf('::');
+                    if (idx !== -1) {
+                      onChangeModel(e.target.value.slice(0, idx), e.target.value.slice(idx + 2));
+                    }
+                  }}
+                  aria-label="使用モデル"
+                  title={modelLocked ? '実行中はモデルを変更できません' : '使用モデルを切り替え'}
+                >
+                  {models.map(m => (
+                    <option key={`${m.provider}::${m.id}`} value={`${m.provider}::${m.id}`}>
+                      {m.name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {onManageModels && (
+                <button
+                  type="button"
+                  className="ag-icon-btn ag-model-manage-btn"
+                  onClick={onManageModels}
+                  title="モデルを追加・削除"
+                  aria-label="モデルを追加・削除"
+                >
+                  <SlidersHorizontal size={13} />
+                </button>
+              )}
+            </div>
           ) : (
-            <span className="ag-model-chip" title={selectedModelId}>
-              <Cpu size={13} />
-              <span>{currentModel?.name ?? selectedModelId}</span>
-            </span>
+            <div className="ag-model-control">
+              <span className="ag-model-chip" title={selectedModelId}>
+                <Cpu size={13} />
+                <span>{currentModel?.name ?? selectedModelId}</span>
+              </span>
+              {onManageModels && (
+                <button
+                  type="button"
+                  className="ag-icon-btn ag-model-manage-btn"
+                  onClick={onManageModels}
+                  title="モデルを追加・削除"
+                  aria-label="モデルを追加・削除"
+                >
+                  <SlidersHorizontal size={13} />
+                </button>
+              )}
+            </div>
           )}
 
           {onChangeDispatchMode && (

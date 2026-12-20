@@ -1,7 +1,269 @@
 import { useEffect, useState } from 'react';
 import { Plus, Power, RefreshCw, Trash2, X } from 'lucide-react';
 import { DELIVERIES, POWER_STATES, api } from '../api';
-import type { HomeResponse, PowerStatus, PromptPreset, SessionSummary } from '../types';
+import type { HomeResponse, ModelOption, PowerStatus, PromptPreset, SessionSummary } from '../types';
+
+export function ModelsModal({
+  open,
+  models,
+  onClose,
+  onAdd,
+  onRemove,
+}: {
+  open: boolean;
+  models: ModelOption[];
+  onClose: () => void;
+  onAdd: (spec: {
+    provider: string;
+    id: string;
+    name: string;
+    baseUrl: string;
+    apiKey: string;
+    contextWindow: number;
+    maxTokens: number;
+    supportsImage: boolean;
+    reasoning: boolean;
+  }) => Promise<void>;
+  onRemove: (provider: string, id: string) => Promise<void>;
+}) {
+  const [provider, setProvider] = useState('');
+  const [modelId, setModelId] = useState('');
+  const [name, setName] = useState('');
+  const [baseUrl, setBaseUrl] = useState('http://127.0.0.1:18080/v1');
+  const [apiKey, setApiKey] = useState('');
+  const [contextWindow, setContextWindow] = useState('131072');
+  const [maxTokens, setMaxTokens] = useState('16384');
+  const [supportsImage, setSupportsImage] = useState(false);
+  const [reasoning, setReasoning] = useState(true);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (open) {
+      setError(null);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const fmtTok = (n?: number | null) => {
+    if (!n) return '-';
+    if (n >= 1024) return `${Math.round(n / 1024)}K`;
+    return String(n);
+  };
+
+  return (
+    <div className="ag-modal-backdrop" role="dialog" aria-modal="true" aria-label="LLM モデルの管理">
+      <div className="ag-modal ag-modal-wide">
+        <div className="ag-modal-head">
+          <h2>LLM モデルの管理</h2>
+          <button type="button" className="ag-icon-btn" onClick={onClose} aria-label="閉じる">
+            <X size={16} />
+          </button>
+        </div>
+
+        <div className="ag-modal-form">
+          <div className="ag-models-list" aria-label="登録済みモデル一覧">
+            {models.map(m => (
+              <div key={`${m.provider}::${m.id}`} className="ag-model-row">
+                <div className="ag-model-row-main">
+                  <div className="ag-model-row-title">
+                    <strong>{m.name}</strong>
+                    <span className="ag-model-badge">{m.provider}</span>
+                    {m.supportsImage && <span className="ag-model-badge">画像</span>}
+                    {m.reasoning && <span className="ag-model-badge">推論</span>}
+                  </div>
+                  <div className="ag-model-row-meta">
+                    <span>{m.id}</span>
+                    <span>•</span>
+                    <span>{m.baseUrl ?? ''}</span>
+                    {(m.contextWindow || m.maxTokens) && (
+                      <>
+                        <span>•</span>
+                        <span>
+                          ctx {fmtTok(m.contextWindow)} / max {fmtTok(m.maxTokens)}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  className="ag-icon-btn"
+                  disabled={busy || models.length <= 1}
+                  title={models.length <= 1 ? '最後の1件は削除できません' : `${m.name} を削除`}
+                  aria-label={`${m.name} を削除`}
+                  onClick={async () => {
+                    if (!confirm(`モデル「${m.name}」(${m.provider} / ${m.id}) を削除しますか？`)) return;
+                    setBusy(true);
+                    setError(null);
+                    try {
+                      await onRemove(m.provider, m.id);
+                    } catch (err) {
+                      setError(err instanceof Error ? err.message : '削除に失敗しました。');
+                    } finally {
+                      setBusy(false);
+                    }
+                  }}
+                >
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <hr className="ag-modal-sep" />
+
+          <h3 className="ag-modal-subtitle">モデルを追加</h3>
+          {error && <p className="ag-modal-error">{error}</p>}
+          <form
+            className="ag-modal-form"
+            onSubmit={async e => {
+              e.preventDefault();
+              setBusy(true);
+              setError(null);
+              try {
+                const ctxNum = Number(contextWindow);
+                const maxNum = Number(maxTokens);
+                if (!Number.isFinite(ctxNum) || !Number.isFinite(maxNum)) {
+                  throw new Error('コンテキスト長・最大出力は数値で入力してください。');
+                }
+                await onAdd({
+                  provider: provider.trim(),
+                  id: modelId.trim(),
+                  name: name.trim(),
+                  baseUrl: baseUrl.trim(),
+                  apiKey: apiKey.trim(),
+                  contextWindow: Math.round(ctxNum),
+                  maxTokens: Math.round(maxNum),
+                  supportsImage,
+                  reasoning,
+                });
+                setProvider('');
+                setModelId('');
+                setName('');
+                setApiKey('');
+              } catch (err) {
+                setError(err instanceof Error ? err.message : '追加に失敗しました。');
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            <div className="ag-model-form-grid">
+              <div>
+                <label htmlFor="model-provider">プロバイダ名</label>
+                <input
+                  id="model-provider"
+                  required
+                  maxLength={64}
+                  spellCheck={false}
+                  value={provider}
+                  onChange={e => setProvider(e.target.value)}
+                  placeholder="mistral-gpu"
+                />
+              </div>
+              <div>
+                <label htmlFor="model-id">モデル ID</label>
+                <input
+                  id="model-id"
+                  required
+                  maxLength={200}
+                  spellCheck={false}
+                  value={modelId}
+                  onChange={e => setModelId(e.target.value)}
+                  placeholder="nemochonk-nano-95b-mxfp4"
+                />
+              </div>
+            </div>
+
+            <label htmlFor="model-name">表示名</label>
+            <input
+              id="model-name"
+              required
+              maxLength={120}
+              value={name}
+              onChange={e => setName(e.target.value)}
+              placeholder="Mistral 5 Nano 95B (GPU server)"
+            />
+
+            <label htmlFor="model-baseurl">Base URL</label>
+            <input
+              id="model-baseurl"
+              required
+              maxLength={300}
+              spellCheck={false}
+              value={baseUrl}
+              onChange={e => setBaseUrl(e.target.value)}
+              placeholder="http://127.0.0.1:18080/v1"
+            />
+
+            <label htmlFor="model-apikey">API Key（任意・空欄は dummy または既存を維持）</label>
+            <input
+              id="model-apikey"
+              maxLength={500}
+              spellCheck={false}
+              value={apiKey}
+              onChange={e => setApiKey(e.target.value)}
+              placeholder="dummy"
+            />
+
+            <div className="ag-model-form-grid">
+              <div>
+                <label htmlFor="model-ctx">コンテキスト長</label>
+                <input
+                  id="model-ctx"
+                  type="number"
+                  min={1024}
+                  max={2000000}
+                  required
+                  value={contextWindow}
+                  onChange={e => setContextWindow(e.target.value)}
+                />
+              </div>
+              <div>
+                <label htmlFor="model-max">最大出力トークン</label>
+                <input
+                  id="model-max"
+                  type="number"
+                  min={256}
+                  max={262144}
+                  required
+                  value={maxTokens}
+                  onChange={e => setMaxTokens(e.target.value)}
+                />
+              </div>
+            </div>
+
+            <div className="ag-model-checks">
+              <label className="ag-checkbox">
+                <input type="checkbox" checked={supportsImage} onChange={e => setSupportsImage(e.target.checked)} />
+                <span>画像入力対応</span>
+              </label>
+              <label className="ag-checkbox">
+                <input type="checkbox" checked={reasoning} onChange={e => setReasoning(e.target.checked)} />
+                <span>推論 (reasoning) 対応</span>
+              </label>
+            </div>
+
+            <div className="ag-modal-actions">
+              <button type="button" className="ag-btn-secondary" onClick={onClose}>
+                閉じる
+              </button>
+              <button
+                type="submit"
+                className="ag-btn-primary"
+                disabled={busy || !provider.trim() || !modelId.trim() || !name.trim() || !baseUrl.trim()}
+              >
+                <Plus size={14} /> 追加
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}
 
 export function ManageProjectModal({
   open,

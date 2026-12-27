@@ -5,6 +5,10 @@ import type { ActivityTurn, ToolStep } from '../timeline';
 import type { SessionMetrics } from '../types';
 import { MarkdownView } from './MarkdownView';
 
+function rate(value: number | null) {
+  return value === null ? '—' : value.toLocaleString('ja-JP', { maximumFractionDigits: 1 }) + ' tok/s';
+}
+
 function formatDurationSec(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
   const hours = Math.floor(s / 3600);
@@ -89,6 +93,7 @@ export const ActivityGroup = memo(function ActivityGroup({ group, streaming, met
     }
   }
 
+  const stats = group.active ? undefined : group.inference;
   const isComplete = !group.active && group.state === 'complete';
   const isTerminalError = Boolean(error) || (!group.active && ['failed', 'interrupted', 'stopped'].includes(group.state ?? ''));
   const showError = isTerminalError || (group.active && failed > 0);
@@ -125,6 +130,13 @@ export const ActivityGroup = memo(function ActivityGroup({ group, streaming, met
         {elapsed && <span className="ag-activity-elapsed">{elapsed}{breakdown}</span>}
         {open ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
       </button>
+      {stats && (
+        <div className="ag-inference">
+          <span>Prefill <strong>{rate(stats.prefill)}</strong></span>
+          <span>Decode <strong>{rate(stats.decode)}</strong></span>
+          {stats.measured < stats.responses && <span>計測 {stats.measured}/{stats.responses}件</span>}
+        </div>
+      )}
       {showError && (
         <div className="ag-activity-error">
           {error ? error.text : `失敗したツール ${failed}件`}
@@ -141,6 +153,16 @@ export const ActivityGroup = memo(function ActivityGroup({ group, streaming, met
       )}
       {open && (
         <div className="ag-activity-body">
+          {stats && (
+            <div className="ag-inference-details">
+              <div>推論 {formatDurationSec(stats.llmMs / 1000)} · ツール {formatDurationSec(stats.toolMs / 1000)}</div>
+              <div>計測できた推論 {stats.measured}件 · 平均TTFT {stats.ttft === null ? '—' : stats.ttft.toFixed(2) + '秒'}{stats.ttftCount > 0 && `（${stats.ttftCount}件）`}</div>
+              {stats.measured > 0 && <>
+                <div>入力 {stats.input?.toLocaleString() ?? '—'} · キャッシュ再利用 {stats.cachePercent === null ? '—' : stats.cachePercent.toFixed(1) + '%'}</div>
+                <div>新規入力 {stats.prompt.toLocaleString()} · 生成 {stats.generated.toLocaleString()} トークン（推論含む）</div>
+              </>}
+            </div>
+          )}
           {onExpandEarlier && (
             <button type="button" className="ag-older-btn" onClick={onExpandEarlier} disabled={loadingEarlier}>
               {loadingEarlier ? '作業の前半を読み込み中…' : '作業の前半を読み込む'}

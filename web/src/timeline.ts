@@ -18,7 +18,31 @@ type Detail =
   | { kind: 'log'; seq: number; time: string; text: string; error: boolean }
   | { kind: 'progress'; seq: number; time: string; text: string };
 
+interface InferenceTotals {
+  measured: number;
+  responses: number;
+  prompt: number;
+  cached: number | null;
+  generated: number;
+  promptMs: number;
+  decodeMs: number;
+  ttftMs: number;
+  ttftCount: number;
+}
+
+function inferenceSummary(t: InferenceTotals, llmMs: number, toolMs: number) {
+  const input = t.cached === null ? null : t.prompt + t.cached;
+  return {
+    prefill: t.promptMs > 0 && t.prompt > 0 ? 1000 * t.prompt / t.promptMs : null,
+    decode: t.decodeMs > 0 && t.generated > 0 ? 1000 * t.generated / t.decodeMs : null,
+    cachePercent: input && t.cached !== null ? 100 * t.cached / input : null,
+    ttft: t.ttftCount ? t.ttftMs / t.ttftCount / 1000 : null,
+    input, llmMs, toolMs, ...t,
+  };
+}
+
 export interface ActivityTurn {
+  inference?: ReturnType<typeof inferenceSummary>;
   kind: 'activity';
   key: string;
   startedAt: string | null;
@@ -60,6 +84,7 @@ function eventLine(event: SessionEvent): { text: string; error: boolean } | null
 function newRun(event: SessionEvent, hasStart: boolean) {
   return {
     group: {
+      inference: undefined as ActivityTurn["inference"],
       kind: 'activity' as const, key: `run-${event.seq}`, startedAt: hasStart ? event.time : null,
       endedAt: event.time, state: null as SessionState | null, active: false, steps: [] as Detail[],
     },
@@ -88,7 +113,7 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
     group.steps.sort((a, b) => a.seq - b.seq);
     if (group.active) items.push(group);
     if (response) items.push({ kind: 'assistant', key: `a-${response.seq}`, text: response.text, time: response.time });
-    if (!group.active && group.steps.length) items.push(group);
+    if (!group.active && (group.steps.length || group.inference)) items.push(group);
     if (stream && group.active) {
       items.push({ kind: 'assistant', key: `${group.key}-stream`, text: stream, time: streamTime, streaming: true });
     }
@@ -109,7 +134,14 @@ export function buildTimeline(events: SessionEvent[], state: SessionState | null
       if (starts) run = newRun(event, true);
       continue;
     }
-    if (event.kind === 'dialog_clear' || event.kind === 'metrics') continue;
+    if (event.kind === 'dialog_clear') continue;
+    if (event.kind === 'metrics') {
+      const totals = b.inference as InferenceTotals | undefined;
+      if (run && totals && (totals.responses || totals.measured)) {
+        run.group.inference = inferenceSummary(totals, Number(b.llmMs), Number(b.toolMs));
+      }
+      continue;
+    }
 
     run ??= newRun(event, startsWork(event));
     const { group, tools } = run;

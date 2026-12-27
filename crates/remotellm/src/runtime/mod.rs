@@ -913,6 +913,7 @@ impl Runtime {
                 if let Some(content) = message.get("message") {
                     match content.get("role").and_then(|v| v.as_str()) {
                         Some("assistant") => {
+                            run.metrics.get_or_insert_with(RunMetrics::new).inference.responses += 1;
                             let text = output_text(content.get("content"), 48_000);
                             if !text.is_empty() {
                                 run.last_assistant_text = Some(text.clone());
@@ -1007,6 +1008,12 @@ impl Runtime {
             }
             "extension_ui_request" => {
                 let method = message.get("method").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "setStatus" && message["statusKey"] == "remotellm.inference" {
+                    if let Some(text) = message["statusText"].as_str() {
+                        run.metrics.get_or_insert_with(RunMetrics::new).inference.record(text);
+                    }
+                    return;
+                }
                 let is_dialog = matches!(method, "select" | "confirm" | "input" | "editor");
                 let msg_id = message.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                 if is_dialog && !run.stop {
@@ -1262,6 +1269,7 @@ impl Runtime {
                         "compactionMs": m.compaction_ms,
                         "waitingMs": m.waiting_ms,
                         "toolCount": m.tool_count,
+                        "inference": m.inference,
                     }),
                 );
             }

@@ -87,6 +87,31 @@ export default function observer(pi: ExtensionAPI) {
   pi.on('agent_start', (_event, ctx) => { begin(ctx); });
 
   // Timing-only spans (never record message bodies): model turns, assistant/user messages and context compaction.
+  // Measure from Pi's outgoing request to the first generated delta, including reasoning.
+  let requestedAt: number | undefined;
+  let ttftMs: number | undefined;
+  pi.on('before_provider_request', () => {
+    requestedAt = performance.now();
+    ttftMs = undefined;
+  });
+  pi.on('provider_stream_event', (event, ctx) => {
+    if (requestedAt === undefined || event.api !== 'openai-completions') return;
+    const chunk = event.data as {
+      choices?: { delta?: Record<string, unknown> }[];
+      timings?: Record<string, unknown>;
+    };
+    const delta = chunk?.choices?.[0]?.delta;
+    if (ttftMs === undefined && (delta?.content || delta?.reasoning_content || delta?.reasoning || delta?.tool_calls)) {
+      ttftMs = performance.now() - requestedAt;
+    }
+    if (!chunk?.timings) return;
+    requestedAt = undefined;
+    const { prompt_n, prompt_ms, predicted_n, predicted_ms, cache_n } = chunk.timings;
+    const fields = { prompt_n, prompt_ms, predicted_n, predicted_ms, cache_n, ttftMs };
+    ctx.ui.setStatus('remotellm.inference', JSON.stringify(fields, (key, value) =>
+      key === '' || typeof value === 'number' ? value : undefined));
+  });
+
   function span(name: string, startType: string, endType: string) {
     pi.on(startType as any, (event: any, ctx: any) => {
       const active = begin(ctx);

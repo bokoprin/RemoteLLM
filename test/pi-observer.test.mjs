@@ -12,7 +12,7 @@ function fixture(t) {
   observer({ on: (name, fn) => handlers.set(name, fn) });
   const ctx = { sessionManager: { getSessionFile: () => join(directory, 'test.jsonl') } };
   return {
-    directory, emit: (type, event = {}) => handlers.get(type)({ type, ...event }, ctx),
+    directory, ctx, emit: (type, event = {}) => handlers.get(type)({ type, ...event }, ctx),
     log: () => readFileSync(join(directory, 'observer', 'test.ndjson'), 'utf8'),
   };
 }
@@ -105,4 +105,21 @@ test('ログが書けない場合もツールの実行フックから例外を�
   assert.equal(emit('tool_execution_start', { toolName: 'read', toolCallId: 'read' }), undefined);
   await emit('agent_settled', { aborted: false });
   assert.equal(warning.mock.callCount(), 1);
+});
+
+test('推論統計はリクエストごとに一度だけ数値を通知する', t => {
+  const { emit, ctx } = fixture(t);
+  const samples = [];
+  ctx.ui = { setStatus: (key, text) => samples.push(JSON.parse(text)) };
+  const stream = data => emit('provider_stream_event', { api: 'openai-completions', data });
+  emit('before_provider_request');
+  stream({ choices: [{ delta: { reasoning_content: 'private' } }] });
+  const timings = { prompt_n: 23, prompt_ms: 12, predicted_n: 7, predicted_ms: 33, cache_n: 8 };
+  stream({ timings: { ...timings, other: 'private' } });
+  stream({ timings });
+  emit('before_provider_request');
+  stream({ usage: {} });
+  assert.equal(samples.length, 1);
+  assert.ok(samples[0].ttftMs >= 0);
+  assert.deepEqual(samples[0], { ...timings, ttftMs: samples[0].ttftMs });
 });

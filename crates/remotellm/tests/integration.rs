@@ -810,6 +810,15 @@ async fn test_09_auto_title_stats_compact_chat_presets_delete() {
     app.post(&format!("/api/session/{sid}/instruction"), &pc, cmd(json!({ "mode": "start", "text": "hello" })), &[]).await;
     eventually("agent spawns", || async { launcher.get(&sid).is_some() }).await;
     let agent = launcher.get(&sid).unwrap();
+    for sample in [
+        json!({"prompt_n":100, "prompt_ms":50, "cache_n":20, "predicted_n":10, "predicted_ms":200, "ttftMs":60}),
+        json!({"prompt_n":300, "prompt_ms":100, "cache_n":80, "predicted_n":60, "predicted_ms":400, "ttftMs":140}),
+    ] {
+        agent.emit(json!({
+            "type": "extension_ui_request", "method": "setStatus",
+            "statusKey": "remotellm.inference", "statusText": sample.to_string()
+        }));
+    }
     agent.emit(json!({
         "type": "message_end",
         "message": { "role": "assistant", "content": [{ "type": "text", "text": "こんにちは！" }] }
@@ -822,6 +831,17 @@ async fn test_09_auto_title_stats_compact_chat_presets_delete() {
             && h["session"]["stats"]["contextUsage"]["tokens"] == 1200
     })
     .await;
+
+    let history = app.get(&format!("/api/session/{sid}/history"), &pc, &[]).await.1;
+    let metrics = history["events"].as_array().unwrap().iter().find(|e| e["kind"] == "metrics").unwrap();
+    let totals = &metrics["body"]["inference"];
+    assert_eq!(totals["measured"], 2);
+    assert_eq!(totals["cached"], 100);
+    assert_eq!(totals["prompt"], 400);
+    assert_eq!(totals["generated"], 70);
+    assert_eq!(totals["promptMs"], 150.0);
+    assert_eq!(totals["decodeMs"], 600.0);
+    assert_eq!(totals["ttftMs"], 200.0);
 
     // Compact
     assert_eq!(app.post(&format!("/api/session/{sid}/compact"), &pc, cmd(json!({})), &[]).await.0, 202);

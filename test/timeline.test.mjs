@@ -72,3 +72,22 @@ test('長い履歴の途中から表示しても実行時間を捏造せず、�
   assert.equal(timeline[1].active, true);
   assert.equal(timeline.at(-1).streaming, true);
 });
+
+test('作業別の速度は合計時間で計算し、古い作業や未計測の作業には流用しない', () => {
+  const inference = { prompt: 400, cached: 100, generated: 70, promptMs: 150, decodeMs: 600,
+    measured: 2, responses: 2, ttftCount: 2, ttftMs: 200 };
+  const runs = buildTimeline([
+    event(1, 'instruction'), event(2, 'metrics', { inference, llmMs: 2000, toolMs: 8000 }),
+    event(3, 'state', { state: 'complete' }),
+    event(4, 'instruction'), event(5, 'state', { state: 'complete', reason: '終了' }),
+    event(6, 'metrics', { llmMs: 1 }),
+    event(7, 'instruction'), event(8, 'metrics', { inference: { responses: 1, measured: 0 } }),
+    event(9, 'state', { state: 'complete' }),
+  ], 'complete').filter(item => item.kind === 'activity');
+  assert.equal(runs[0].inference.prefill, 400000 / 150);
+  assert.equal(runs[0].inference.decode, 70000 / 600);
+  assert.equal(runs[0].inference.cachePercent, 20);
+  assert.equal(runs[0].inference.ttft, 0.1);
+  assert.equal(runs[1].inference, undefined);
+  assert.equal(runs[2].inference.decode, null);
+});

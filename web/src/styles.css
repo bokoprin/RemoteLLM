@@ -243,6 +243,12 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-activity-toggle.is-complete { color: #60a5fa; }
 .ag-activity-toggle.is-error { color: var(--ag-err); }
 .ag-activity-error { font-size: 0.8rem; color: var(--ag-err); overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; line-clamp: 2; -webkit-line-clamp: 2; overflow: hidden; }
+.ag-inference, .ag-inference-details {
+  font-size: 0.78rem; color: var(--ag-muted); font-variant-numeric: tabular-nums; line-height: 1.65;
+}
+.ag-inference { display: flex; flex-wrap: wrap; gap: 0 1rem; }
+.ag-inference span { white-space: nowrap; }
+.ag-inference strong { color: var(--ag-text); font-weight: 500; }
 .ag-activity-note { font-size: 0.78rem; color: var(--ag-muted); }
 .ag-activity-live-progress {
   margin-top: 0.35rem;

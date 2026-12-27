@@ -456,7 +456,7 @@ fn untracked_preview(root: &str, rel: &str) -> Option<String> {
         return None;
     }
     let real = fs::canonicalize(&current).ok()?;
-    if !contains(root, &real.to_string_lossy()) {
+    if !real.starts_with(fs::canonicalize(root).ok()?) {
         return None;
     }
     let mut file = fs::File::open(&current).ok()?;

@@ -2,39 +2,39 @@
 
 ## Windows ノート PC
 
-セットアップ済みの PC では、リポジトリ直下の `RemoteLLM.exe` をダブルクリックします。既存の実行管理が動いていれば再利用し、Edge または Chrome を `--app` と専用プロファイル `%LOCALAPPDATA%\RemoteLLM\browser` で起動し、操作画面を独立したウィンドウとして開きます。普段のブラウザのログイン状態や拡張は使わず、プロセスも別なのでブラウザを閉じても操作画面は残ります。Edge と Chrome のどちらも無い PC は既定のブラウザを開きます。PC の登録は起動時に行われますが、通知を使う初回はそのウィンドウで通知を許可します。普段のブラウザで開いていた端末登録は残るので `node src/cli.mjs devices` で確認し、不要なら `node src/cli.mjs device-revoke "<端末ID>" --confirmed` で解除します。実行管理を開き直すと専用ウィンドウがもう1つ開くため、古いウィンドウは閉じます。ショートカットを作る場合は、実行ファイルをリポジトリ内に置いたまま、ショートカットだけをデスクトップなどに置きます。
+セットアップ済みの PC では、リポジトリ直下の `RemoteLLM.exe` をダブルクリックします。既存の実行管理が動いていれば再利用し、Edge または Chrome を `--app` と専用プロファイル `%LOCALAPPDATA%\RemoteLLM\browser` で起動し、操作画面を独立したウィンドウとして開きます。普段のブラウザのログイン状態や拡張は使わず、プロセスも別なのでブラウザを閉じても操作画面は残ります。Edge と Chrome のどちらも無い PC は既定のブラウザを開きます。PC の登録は起動時に行われますが、通知を使う初回はそのウィンドウで通知を許可します。普段のブラウザで開いていた端末登録は残るので `.\remotellm.exe devices` で確認し、不要なら `.\remotellm.exe device-revoke "<端末ID>" --confirmed` で解除します。実行管理を開き直すと専用ウィンドウがもう1つ開くため、古いウィンドウは閉じます。ショートカットを作る場合は、実行ファイルをリポジトリ内に置いたまま、ショートカットだけをデスクトップなどに置きます。
 
-Git から取得した場合は `npm ci` と `npm run build:launcher` で実行ファイルをビルドします。ランチャーは Windows の .NET Framework と同じフォルダのアプリ一式を使用します。起動時のエラーの詳細はデータディレクトリの `launcher.log` で確認できます。
+ビルドは [初回セットアップ](../README.md) を参照してください。起動ログはデータディレクトリの `launcher.log` にあります。
 
 ### CLI で起動する場合
 
-1. Node.js 24.13.0 と Git for Windows を用意し、通常の Windows ユーザーでリポジトリを開く。Pi は同じノート PC の WSL Ubuntu で動かす。
-2. `npm ci`、`npm run build`、`npm test` を実行する。既存の `config.local.json` がなければ `config.windows.example.json` をコピーする。実行ファイル、CLI JavaScript、プロバイダー、モデル ID、ベース URL を実環境に合わせる。
-3. `node src/cli.mjs doctor` で対応 Pi の版を確認し、`npm start` で起動する。Windows の [ローカル画面](http://127.0.0.1:43120/) で登録コードを入力する。
-4. 別の PowerShell から `node src/cli.mjs status` で常駐状態を確認する。停止は `node src/cli.mjs stop` を使い、再度 `status` で終了を確認する。実行中なら Pi に中断を要求し、実行管理は最大25秒、WSL 側の終了を待つ。残存処理を確認できなかったセッションは中断扱いとなる。
+1. Node.js 24.13.0 と Rust、Git for Windows を用意し、通常の Windows ユーザーでリポジトリを開く。Pi は同じノート PC の WSL Ubuntu で動かす。
+2. `npm ci`、`npm run build`、`npm test` を実行し、README の手順で Rust 版をビルド・配置する。既存の `config.local.json` がなければ `config.windows.example.json` をコピーする。実行ファイル、CLI JavaScript、プロバイダー、モデル ID、ベース URL を実環境に合わせる。
+3. `.\remotellm.exe doctor` で対応 Pi の版を確認し、`npm start` で起動する。Windows の [ローカル画面](http://127.0.0.1:43120/) で登録コードを入力する。
+4. 別の PowerShell から `.\remotellm.exe status` で常駐状態を確認する。停止は `.\remotellm.exe stop` を使い、再度 `status` で終了を確認する。実行中なら Pi に中断を要求し、実行管理は最大25秒、WSL 側の終了を待つ。残存処理を確認できなかったセッションは中断扱いとなる。
 
 登録と権限はローカル端末で設定する。
 
 ```powershell
-node src/cli.mjs device-issue "Windows PC" admin
-node src/cli.mjs project-add "C:\開発\既存 プロジェクト" "既存プロジェクト"
-node src/cli.mjs projects
-node src/cli.mjs device-issue "スマートフォン" control "<プロジェクトID>"
-node src/cli.mjs devices
-node src/cli.mjs device-revoke "<端末ID>" --confirmed
+.\remotellm.exe device-issue "Windows PC" admin
+.\remotellm.exe project-add "C:\開発\既存 プロジェクト" "既存プロジェクト"
+.\remotellm.exe projects
+.\remotellm.exe device-issue "スマートフォン" control "<プロジェクトID>"
+.\remotellm.exe devices
+.\remotellm.exe device-revoke "<端末ID>" --confirmed
 ```
 
 `admin` はループバック画面でのプロジェクト登録・解除も許可する。`control` は指定したプロジェクトの閲覧と実行操作、`read` は閲覧のみ。複数のプロジェクト ID を渡せる。`'*'` は将来登録したプロジェクトにも適用される。解除すると、その端末の操作と待機中の履歴取得が失効する。ブラウザの登録は30日で期限切れとなる。
 
 開発権限のある端末で自然文を指示すると、Pi は現在の OS ユーザーと同等の開発権限でツールを使う。プロジェクト権限は RemoteLLM の API の境界である。Pi の全ツールに共通の必須承認は設定していない。プロジェクト内の設定・拡張・ツール出力、OS の同一ユーザーで動く既存 CLI を信頼できる環境で使う。アプリ経由の競合は同一作業ツリー単位で直列化する。外から直接実行するエディタ、CLI や他のツールも操作時に調整する。
 
-GUI を閉じてもバックグラウンドの Node プロセスは継続する。Windows ログオン後に自動起動したい場合は、通常ユーザーで以下を登録する。既存の同名タスクがあれば確認する。
+GUI を閉じてもバックグラウンドの Rust プロセスは継続する。Windows ログオン後に自動起動したい場合は、通常ユーザーで以下を登録する。既存の同名タスクがあれば確認する。
 
 ```powershell
 $remoteLlmRoot = (Resolve-Path .).Path
-$remoteLlmNode = (Get-Command node.exe).Source
-$remoteLlmArgs = '"{0}" --config "{1}" serve' -f (Join-Path $remoteLlmRoot 'src\cli.mjs'), (Join-Path $remoteLlmRoot 'config.local.json')
-$remoteLlmAction = New-ScheduledTaskAction -Execute $remoteLlmNode -Argument $remoteLlmArgs -WorkingDirectory $remoteLlmRoot
+$remoteLlmExe = Join-Path $remoteLlmRoot 'remotellm.exe'
+$remoteLlmArgs = '--config "{0}" serve' -f (Join-Path $remoteLlmRoot 'config.local.json')
+$remoteLlmAction = New-ScheduledTaskAction -Execute $remoteLlmExe -Argument $remoteLlmArgs -WorkingDirectory $remoteLlmRoot
 $remoteLlmUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $remoteLlmTrigger = New-ScheduledTaskTrigger -AtLogOn -User $remoteLlmUser
 $remoteLlmPrincipal = New-ScheduledTaskPrincipal -UserId $remoteLlmUser -LogonType Interactive -RunLevel Limited
@@ -92,13 +92,13 @@ WSL の既存 `qwen-gpu-tunnel.service` は LAN 経路から GPU のループバ
 
 ## 自宅側の GPU 起動中継
 
-自宅LANに有線で到達でき、GPU・ノートPC停止時にも通電とネット接続が続く機器を選ぶ。Node.js を実行できる Linux 機器を前提とする。管理者権限は OS の初期設定に使い、常駐は専用の一般ユーザーで稼働させる。
+自宅LANに有線で到達でき、GPU・ノートPC停止時にも通電とネット接続が続く機器を選ぶ。Rust 版を実行できる Linux 機器を前提とする。管理者権限は OS の初期設定に使い、常駐は専用の一般ユーザーで稼働させる。
 
 開発画面から GPU を正常停止する場合は、Windows 側の `config.local.json` の `gpu.shutdownSshTarget` に `user@hostname` を指定できる。Windows の OpenSSH がホスト鍵を確認済みで、対象ユーザーが `sudo -n /sbin/poweroff` を実行できることが前提。ON 操作は従来の WoL 経路を使用する。OFF 操作では SSH の受付と、その後に SSH へ到達できるかを表示する。物理的な電源状態の確認は管理機器などで行う。
 
-1. `npm ci --omit=dev` で導入し、`config.wake.example.json` を中継用の設定にコピーする。実機の有線 MAC、対象 LAN のブロードキャスト、GPU の tailnet SSH アドレス、モデル、API キーファイルを指定する。キーは中継専用ユーザーだけが読めるファイルに置く。GPU を検証した実環境では `enp4s0`、MAC `D8:43:AE:12:D1:4E`、LAN `192.168.10.0/24`。
+1. `npm ci && npm run build && cargo build --locked --release -p remotellm` でビルドし、`target/release/remotellm` を `/opt/remotellm/remotellm` に配置して、`config.wake.example.json` を中継用の設定にコピーする。実機の有線 MAC、対象 LAN のブロードキャスト、GPU の tailnet SSH アドレス、モデル、API キーファイルを指定する。キーは中継専用ユーザーだけが読めるファイルに置く。GPU を検証した実環境では `enp4s0`、MAC `D8:43:AE:12:D1:4E`、LAN `192.168.10.0/24`。
 2. 中継自身から GPU へ、SSH のローカルポート転送を別サービスで維持する。たとえば中継の専用ユーザーで `ssh -NT -o BatchMode=yes -o ExitOnForwardFailure=yes -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -L 127.0.0.1:18080:127.0.0.1:18080 user@gpu-name.example.ts.net` を使用する。GPU 停止後の復帰に備え、`Restart=always` と `RestartSec=5` を設定する。GPU 側の SSH 鍵の権限とループバック推論ポート転送先を制限する。
-3. 中継を `node src/cli.mjs --config /etc/remotellm/wake.json serve` で起動し、中継側で `node src/cli.mjs --config /etc/remotellm/wake.json device-issue "スマートフォン" wake` を実行する。必要なら PC 向けコードも発行する。Tailscale の HTTPS を有効にして、各端末で中継の画面を登録する。端末解除も中継側の CLI で実施する。
+3. 中継を `/opt/remotellm/remotellm --config /etc/remotellm/wake.json serve` で起動し、中継側で `/opt/remotellm/remotellm --config /etc/remotellm/wake.json device-issue "スマートフォン" wake` を実行する。必要なら PC 向けコードも発行する。Tailscale の HTTPS を有効にして、各端末で中継の画面を登録する。端末解除も中継側の CLI で実施する。
 4. GPU が稼働した状態で中継の画面を開き、状態が推論可能になることを確認する。起動要求前に API のヘルス、モデル一覧と最小推論を確認し、到達できない場合に固定MACへWoLを送る。通常の SSH 到達と推論可否は別の状態として表示する。
 5. 現地で復旧できる機会に S5 の試験を行う。GPUを正常シャットダウンし、UEFI の PCIe Wake / WoL、NIC の `Supports Wake-on` と `Wake-on: g`、待機電源、Ubuntu を優先する起動順、`tailscaled`、`strata-llm.service` とユーザー linger を確認する。有線LAN内での S5 起動、tailnet からの起動、ノート PC 停止・スマホ回線からの起動の順に試す。失敗した場合は中継到達、ブロードキャスト、リンクLEDと待機電源、Ubuntu起動、tailnet SSH、モデル一覧と最小推論の順に切り分ける。S5 非対応なら、対象機器の BMC/IPMI またはルーターの対応電源管理機能を検討する。 [Tailscale の WoL 構成例](https://tailscale.com/blog/wake-on-lan-tailscale-upsnap)
 
@@ -115,8 +115,8 @@ Type=simple
 User=remotellm
 WorkingDirectory=/opt/remotellm
 Environment=REMOTELLM_CONFIG=/etc/remotellm/wake.json
-ExecStart=/usr/bin/node /opt/remotellm/src/cli.mjs serve
-ExecStop=/usr/bin/node /opt/remotellm/src/cli.mjs stop
+ExecStart=/opt/remotellm/remotellm serve
+ExecStop=/opt/remotellm/remotellm stop
 Restart=on-failure
 UMask=0077
 TimeoutStopSec=35
@@ -132,20 +132,17 @@ WantedBy=multi-user.target
 - 観察ログに残す対象は、ツール引数のパス、シェルコマンドから認識できた操作名、ADB インストールに現れる APK のパス候補。引数全体とテキスト出力は、同じ Pi 起動内で照合できる指紋として記録する。`executionMs` は Pi が報告したツール実行時間、`elapsedMs` は開始イベントから終了イベントまでの時間。取得できない値は `null` になる。
 - バックアップは `stop` と `status` で停止を確認してから、データディレクトリ全体とローカル設定をアクセス制限のある場所へコピーする。同じユーザーで復元し、認証・セッション・Pi を再確認する。履歴を全消去する場合は停止後にデータの保存先を空の専用ディレクトリへ切り替える。旧ディレクトリを削除する場合は、バックアップと絶対パスを確認し、開発フォルダと区別する。セッション個別の物理削除は未対応。
 - 更新前にコミット ID と依存ロック、データのバックアップを記録する。新しい版で `npm ci`、`npm test`、`doctor`、試験セッションの順に確認する。戻す場合は前のコード・ロックと対応するデータを同時に復元する。Pi の版は起動時に固定値と照合する。Pi の更新は別途試験したうえで対応版を変更する。
-- Pi が終了すると作業結果と所要時間が確定する。入力欄の上に子プロセスの終了待ちが表示されている間は、作業フォルダのロックが維持される。残存処理の確認が必要になった場合は、Pi、WSL の子孫、WSL から別起動した Windows プロセスを確認する。`node src/cli.mjs recover "<セッションID>" --confirmed` で作業フォルダのロックを解除できる。WSL のリースが残っている場合は解除を拒否する。次の指示はセッションを開いて明示的に送る。
+- Pi が終了すると作業結果と所要時間が確定する。入力欄の上に子プロセスの終了待ちが表示されている間は、作業フォルダのロックが維持される。残存処理の確認が必要になった場合は、Pi、WSL の子孫、WSL から別起動した Windows プロセスを確認する。`.\remotellm.exe recover "<セッションID>" --confirmed` で作業フォルダのロックを解除できる。WSL のリースが残っている場合は解除を拒否する。次の指示はセッションを開いて明示的に送る。
 - 「ホストに接続できません」では Windows の常駐状態、スリープ、ブラウザの URL、tailnet の順に確認する。Pi の起動失敗は `doctor`、WSL からの GPU トンネル、プロバイダー・モデル・ベース URL の一致を確認する。入力形式や拡張を切り分けるときは試験用設定で調査する。
 
 ## ソフトウェアと機能対応
 
 | 構成 | 版・ライセンス | 利用範囲 |
 |---|---|---|
-| Node.js | 検証時24.13.0、MIT および同梱ライセンス | HTTP、SQLite、プロセス管理 |
+| Node.js | 24.13.0 以降 | Web ビルドとテスト |
 | Pi Coding Agent | 1.6.0、MIT | 既存の設定・ツール・スキル・拡張、RPC、セッション保存 |
-| marked | 18.3.0、MIT | Markdown のトークン化。UI は許可した DOM のみ組み立てる |
-| web-push | 3.6.7、MPL-2.0 | VAPID、通知暗号化と送信 |
-| playwright-core | 1.65.1、Apache-2.0、開発依存 | Windows の既存 Edge を使う試験 |
 
-依存するパッケージと版は `package-lock.json`、各ライセンス本文は `npm ci` 後の各パッケージで確認できる。Windows・WSL・Git・Python 3・Tailscale は環境側の依存。
+依存するパッケージと版は `Cargo.lock` と `package-lock.json`、各ライセンス本文は `npm ci` 後の各パッケージで確認できる。Windows・WSL・Git・Python 3・Tailscale は環境側の依存。
 
 | Pi | GUI の対応 |
 |---|---|

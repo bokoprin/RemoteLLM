@@ -5,9 +5,8 @@
 ## 実行環境と再現
 
 - 実機は Windows ノート PC、WSL Ubuntu、Pi 1.6.0、GPU サーバーの Ubuntu 24.04.4 と稼働中の Strata API。`qwen-gpu/qwen3.8-flash-next-ud-iq3_xxs` へ既存 SSH 転送経由で接続した。
-- `npm run build` はプロジェクト内 JavaScript の構文検証。`npm test` は Node.js の HTTP 統合試験と Git の実操作。複数クライアントの認証と同期、同時指示、承認競合、停止、保存復旧と GPU 電源状態の試験には制御可能な代替 Pi／GPU を使う。
-- `node scripts/verify-real.mjs` は実 Pi、実 GPU モデル、Git のあるテストフォルダで、編集、構文検証、テスト、逐次応答、差分、使用した Pi 設定を検証する。
-- `node scripts/verify-real.mjs --browser` は Windows Edge、1440×900・390×844 の独立ブラウザコンテキストで実行する。実験用プロジェクトと Pi 拡張を一時フォルダに作り、同じセッションの閲覧・入力確認・縦画面レビュー・停止、再開と失敗コマンドの終了コードを試す。物理端末の代わりに Windows 上の縦画面を使う。試験の保存先はスクリプトの出力に表示される。
+- `npm ci`、`npm run build`、`npm test` の順に実行する。Web 画面と Pi 監視のテストに続き、Rust の単体・統合試験を行う。
+- 実機ではテスト用プロジェクトを登録し、PC とスマートフォンでの同期、Pi の応答、編集差分、停止・再開を確認する。
 - `npm audit --audit-level=high` で依存パッケージを検査する。実機用の設定、別ネットワークと電源中継は [導入手順](OPERATIONS.md) に従う。
 
 ## 2026-11-28 の検証記録

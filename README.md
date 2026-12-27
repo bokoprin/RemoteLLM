@@ -4,7 +4,7 @@ Windows ノート PC 上の Pi を、PC とスマートフォンのブラウザ�
 
 ## Windows で起動
 
-Node.js 24.13.0、Git、WSL Ubuntu にインストール済みの Pi 1.6.0 が必要です。設定例は検証に使った Pi と GPU モデルを参照します。
+実行には Git と設定に対応する WSL Ubuntu 上の Pi が必要です。ソースからのビルドには Node.js 24.13 以降、Rust（Edition 2024 対応）、Visual Studio の C++ ビルドツールを用意します。
 
 セットアップ済みの PC では、リポジトリのルートにある `RemoteLLM.exe` をダブルクリックします。実行管理がバックグラウンドで起動し、Edge または Chrome が専用のアプリウィンドウとして操作画面を開きます。開いているブラウザのタブには混ざらず、専用プロファイル `%LOCALAPPDATA%\RemoteLLM\browser` を使うためブラウザを閉じても残ります。PC のローカルブラウザは起動時に登録され、通知を使う初回だけそのウィンドウで通知を許可します。Edge と Chrome のどちらも無い PC は既定のブラウザを開きます。
 
@@ -15,8 +15,10 @@ npm ci
 if (-not (Test-Path -LiteralPath config.local.json)) {
   Copy-Item -LiteralPath config.windows.example.json -Destination config.local.json
 }
-node src/cli.mjs doctor
-npm run build:launcher
+npm run build
+cargo build --locked --release -p remotellm
+Copy-Item .\target\release\remotellm.exe .\remotellm.exe
+.\remotellm.exe doctor
 ```
 
 生成した `RemoteLLM.exe` を開きます。「プロジェクトを管理」で既存フォルダの絶対パスを登録し、セッションを作成します。Pi は現在の Windows ユーザーと WSL ユーザーの開発環境で稼働します。
@@ -28,4 +30,4 @@ npm run build:launcher
 | 要求別の実装状況、試験手順、結果と制約 | [受け入れ試験](docs/ACCEPTANCE.md) |
 | 製品要求 | [要求仕様書](docs/PiRemote_GUI_REQUIREMENTS.md) |
 
-`npm test` で自動試験、`npm run build` で JavaScript の構文検証を実行できます。実際の Pi・GPU と Edge による試験手順は受け入れ試験を参照してください。
+Web 画面は Rust のビルド時に埋め込まれます。画面を変更したら `npm run build` の後に Rust を再ビルドしてください。`npm test` は画面・Pi 監視のテストと Rust サーバーのテストを実行します。

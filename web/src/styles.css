@@ -115,7 +115,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 }
 .ag-new-conv-btn:hover:not(:disabled) { background: var(--ag-hover); border-color: var(--ag-border-strong); }
 
-.ag-sidebar-scroll { flex: 1; overflow-y: auto; padding: 0.6rem 0.5rem; }
+.ag-sidebar-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; padding: 0.6rem 0.5rem; }
 .ag-section-head { display: flex; align-items: center; justify-content: space-between; padding: 0.15rem 0.35rem 0.35rem; }
 .ag-section-label { font-size: 0.74rem; font-weight: 600; color: var(--ag-muted); letter-spacing: 0.03em; }
 .ag-section-actions { display: flex; align-items: center; gap: 2px; }
@@ -123,9 +123,10 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-empty-projects { padding: 0.75rem 0.5rem; display: grid; gap: 0.6rem; }
 .ag-empty-projects p { margin: 0; font-size: 0.82rem; color: var(--ag-muted); }
 
-.ag-project-tree { display: grid; gap: 0.15rem; }
+.ag-project-tree { display: grid; gap: 0.15rem; min-width: 0; }
+.ag-project-node { min-width: 0; }
 .ag-project-row {
-  display: flex; align-items: center; border-radius: 7px; padding-right: 2px;
+  display: flex; align-items: center; border-radius: 7px; padding-right: 2px; min-width: 0;
 }
 .ag-project-row:hover, .ag-project-row.is-selected { background: var(--ag-surface); }
 .ag-project-row.is-recent { background: rgba(99, 132, 255, 0.14); }
@@ -139,7 +140,7 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-project-add { opacity: 0.65; flex-shrink: 0; }
 .ag-project-row:hover .ag-project-add { opacity: 1; }
 
-.ag-thread-list { display: grid; gap: 1px; padding-left: 1.15rem; margin: 0.1rem 0 0.3rem; }
+.ag-thread-list { display: grid; gap: 1px; padding-left: 1.15rem; margin: 0.1rem 0 0.3rem; min-width: 0; }
 .ag-thread-item {
   display: flex; align-items: center; justify-content: space-between; gap: 0.4rem;
   width: 100%; padding: 0.36rem 0.55rem; border-radius: 7px; text-align: left;
@@ -687,13 +688,13 @@ button:disabled { opacity: 0.4; cursor: default; }
 .ag-mode-opt-sub { font-size: 0.74rem; color: var(--ag-muted); }
 
 .ag-chat-list { display: grid; gap: 0.65rem; }
-.ag-chat-group { display: grid; gap: 1px; }
+.ag-chat-group { display: grid; gap: 1px; min-width: 0; }
 .ag-chat-group-label {
   font-size: 0.72rem; font-weight: 600; color: var(--ag-muted); padding: 0.2rem 0.5rem;
 }
 
 .ag-thread-row {
-  display: flex; align-items: center; border-radius: 7px; padding-right: 2px;
+  display: flex; align-items: center; border-radius: 7px; padding-right: 2px; min-width: 0;
 }
 .ag-thread-row:hover { background: var(--ag-surface); }
 .ag-thread-row.is-active { background: var(--ag-hover); }

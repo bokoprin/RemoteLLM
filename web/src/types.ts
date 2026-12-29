@@ -125,6 +125,7 @@ export interface SessionSummary {
   kind: SessionKind;
   pinned: boolean;
   webSearch: boolean;
+  autoReview: boolean;
   systemPrompt: string;
 }
 

@@ -145,6 +145,64 @@ async fn send_magic_packet(gpu: &GpuConfig) -> Result<(), String> {
     Ok(())
 }
 
+fn is_in_broadcast_subnet(broadcast: &str) -> bool {
+    let Ok(bcast) = broadcast.parse::<std::net::Ipv4Addr>() else {
+        return false;
+    };
+    let Ok(sock) = std::net::UdpSocket::bind("0.0.0.0:0") else {
+        return false;
+    };
+    if sock.connect((bcast, 9)).is_err() {
+        return false;
+    }
+    match sock.local_addr() {
+        Ok(std::net::SocketAddr::V4(addr)) => addr.ip().octets()[..3] == bcast.octets()[..3],
+        _ => false,
+    }
+}
+
+async fn send_wol_via_ssh(
+    backend: &dyn PowerBackend,
+    gpu: &GpuConfig,
+    target: &str,
+) -> Result<(), String> {
+    let hex: String = gpu
+        .mac
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .collect();
+    if hex.len() != 12 {
+        return Err("MAC アドレスが無効です。".to_string());
+    }
+    let remote_cmd = format!(
+        "python3 -c 'import socket,sys; s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); s.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1); s.sendto(bytes([255]*6)+bytes.fromhex(sys.argv[1])*16,(sys.argv[2],9))' {hex} {}",
+        gpu.broadcast
+    );
+    let args: Vec<String> = [
+        "-n",
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=yes",
+        "-o",
+        "ConnectTimeout=5",
+        "-o",
+        "ConnectionAttempts=1",
+        "--",
+        target,
+        remote_cmd.as_str(),
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    backend
+        .run_ssh("ssh", &args)
+        .await
+        .map_err(|e| e.stderr)
+}
+
 async fn probe_gpu(client: &reqwest::Client, gpu: &GpuConfig) -> (String, String) {
     if gpu.key_file.is_none() {
         let url = format!("{}/models", gpu.api_base);
@@ -157,7 +215,9 @@ async fn probe_gpu(client: &reqwest::Client, gpu: &GpuConfig) -> (String, String
                 return ("preparing".into(), format!("推論 API 応答 HTTP {st}。"));
             }
             Err(_) => {
-                return if tcp_reachable(gpu.network.as_ref()).await {
+                return if tcp_reachable(gpu.network.as_ref()).await
+                    || tcp_reachable(gpu.fallback_network.as_ref()).await
+                {
                     (
                         "preparing".into(),
                         "GPU サーバーは起動中ですが、推論 API の応答を確認できません。".into(),
@@ -201,7 +261,9 @@ async fn probe_gpu(client: &reqwest::Client, gpu: &GpuConfig) -> (String, String
                 }
             }
             Err(_) => {
-                return if tcp_reachable(gpu.network.as_ref()).await {
+                return if tcp_reachable(gpu.network.as_ref()).await
+                    || tcp_reachable(gpu.fallback_network.as_ref()).await
+                {
                     (
                         "preparing".into(),
                         "GPU に到達しました。推論サービスのヘルス応答を待っています。".into(),
@@ -391,6 +453,7 @@ impl Power {
 
     pub fn can_shutdown(&self) -> bool {
         self.gpu.shutdown_ssh_target.is_some()
+            || self.gpu.fallback_shutdown_ssh_target.is_some()
             || (self.gpu.agent_url.is_some() && self.gpu.agent_token_file.is_some())
     }
 
@@ -450,7 +513,23 @@ impl Power {
         tokio::spawn(async move {
             let mut result = this.backend.probe(&this.gpu).await;
             if result.0 == "unreachable" {
-                if this.backend.magic_packet(&this.gpu).await.is_err() {
+                let in_subnet = is_in_broadcast_subnet(&this.gpu.broadcast);
+                let local_ok = this.backend.magic_packet(&this.gpu).await.is_ok();
+                let mut ssh_ok = false;
+                for target in &this.gpu.wol_ssh_targets {
+                    if send_wol_via_ssh(&*this.backend, &this.gpu, target).await.is_ok() {
+                        ssh_ok = true;
+                        break;
+                    }
+                }
+                let wol_ok = if this.gpu.wol_ssh_targets.is_empty() {
+                    local_ok
+                } else if in_subnet {
+                    local_ok || ssh_ok
+                } else {
+                    ssh_ok
+                };
+                if !wol_ok {
                     this.inner.lock().next_refresh_ms = now_ms() + 60_000;
                     this.update("failed", "WoL 送信に失敗しました。", false);
                     this.store.update_request_result(&req, json!({ "delivery": "failed" }));
@@ -501,8 +580,34 @@ impl Power {
         Ok(json!({ "delivery": "sending" }))
     }
 
+    async fn pick_shutdown_target(&self) -> Option<String> {
+        let mut cands: Vec<&str> = Vec::new();
+        if let Some(ref primary) = self.gpu.shutdown_ssh_target {
+            cands.push(primary.as_str());
+        }
+        if let Some(ref fallback) = self.gpu.fallback_shutdown_ssh_target {
+            if !cands.contains(&fallback.as_str()) {
+                cands.push(fallback.as_str());
+            }
+        }
+        if cands.is_empty() {
+            return None;
+        }
+        if cands.len() == 1 {
+            return Some(cands[0].to_string());
+        }
+        for c in &cands {
+            if let Some(host) = c.split('@').nth(1) {
+                if self.backend.check_ssh(host, 22).await {
+                    return Some((*c).to_string());
+                }
+            }
+        }
+        Some(cands[0].to_string())
+    }
+
     async fn run_stop(&self, dev_id: &str, req_id: &str) {
-        if let Some(ref target) = self.gpu.shutdown_ssh_target {
+        if let Some(ref target) = self.pick_shutdown_target().await {
             let args: Vec<String> = [
                 "-n",
                 "-T",

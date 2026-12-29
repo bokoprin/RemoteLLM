@@ -83,6 +83,7 @@ pub struct SessionRow {
     pub kind: String,
     pub pinned: bool,
     pub web_search: bool,
+    pub auto_review: bool,
     pub system_prompt: String,
     pub path: Option<String>,
     pub root: Option<String>,
@@ -121,7 +122,8 @@ const SCHEMA_SQL: &str = r#"
     pi_id TEXT, unresolved INTEGER NOT NULL DEFAULT 0,
     provider TEXT, model TEXT, auto_title INTEGER NOT NULL DEFAULT 0, stats TEXT,
     kind TEXT NOT NULL DEFAULT 'coding', pinned INTEGER NOT NULL DEFAULT 0,
-    web_search INTEGER NOT NULL DEFAULT 0, system_prompt TEXT
+    web_search INTEGER NOT NULL DEFAULT 0, system_prompt TEXT,
+    auto_review INTEGER NOT NULL DEFAULT 0
   );
   CREATE TABLE IF NOT EXISTS events (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, session TEXT NOT NULL,
@@ -187,6 +189,7 @@ impl Store {
             ("kind", "ALTER TABLE sessions ADD COLUMN kind TEXT NOT NULL DEFAULT 'coding'"),
             ("pinned", "ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0"),
             ("web_search", "ALTER TABLE sessions ADD COLUMN web_search INTEGER NOT NULL DEFAULT 0"),
+            ("auto_review", "ALTER TABLE sessions ADD COLUMN auto_review INTEGER NOT NULL DEFAULT 0"),
             ("system_prompt", "ALTER TABLE sessions ADD COLUMN system_prompt TEXT"),
         ] {
             if !cols.iter().any(|c| c == col) {
@@ -617,7 +620,7 @@ impl Store {
             conn.prepare_cached(
                 "SELECT s.id,s.project,s.title,s.state,s.updated,s.archived,s.run,s.pi_id,s.unresolved,\
                  s.provider,s.model,s.auto_title,s.stats,s.kind,s.pinned,s.web_search,s.system_prompt,\
-                 p.path,p.root,p.removed \
+                 p.path,p.root,p.removed,s.auto_review \
                  FROM sessions s LEFT JOIN projects p ON s.project=p.id WHERE s.id=?",
             )
             .unwrap()
@@ -643,6 +646,7 @@ impl Store {
                     path: r.get(17)?,
                     root: r.get(18)?,
                     project_removed: r.get(19)?,
+                    auto_review: r.get::<_, i64>(20)? != 0,
                 })
             })
             .optional()
@@ -686,7 +690,7 @@ impl Store {
                 .prepare_cached(
                     "SELECT s.id,s.project,s.title,s.state,s.updated,s.archived,s.run,s.pi_id,s.unresolved,\
                      s.provider,s.model,s.auto_title,s.stats,s.kind,s.pinned,s.web_search,s.system_prompt,\
-                     p.path,p.root,p.removed \
+                     p.path,p.root,p.removed,s.auto_review \
                      FROM sessions s LEFT JOIN projects p ON p.id=s.project \
                      WHERE (s.kind='chat' OR (p.id IS NOT NULL AND p.removed=0)) \
                      ORDER BY s.pinned DESC,s.updated DESC,s.id",
@@ -714,6 +718,7 @@ impl Store {
                     path: r.get(17)?,
                     root: r.get(18)?,
                     project_removed: r.get(19)?,
+                    auto_review: r.get::<_, i64>(20)? != 0,
                 })
             })
             .unwrap()

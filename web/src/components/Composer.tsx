@@ -1,5 +1,5 @@
 import React, { memo, useRef } from 'react';
-import { ArrowUp, Cpu, Globe, ImagePlus, Plus, SlidersHorizontal, Sparkles, Square, X } from 'lucide-react';
+import { ArrowUp, CheckCircle2, Cpu, Globe, ImagePlus, Plus, SlidersHorizontal, Sparkles, Square, X } from 'lucide-react';
 import { DISPATCH_TIMING } from '../api';
 import type { DispatchMode, ImageAttachment, ModelOption, SessionStats } from '../types';
 
@@ -23,6 +23,9 @@ interface ComposerProps {
   webSearch: boolean;
   onToggleWebSearch?: () => void;
   webSearchLocked?: boolean;
+  autoReview?: boolean;
+  onToggleAutoReview?: () => void;
+  autoReviewLocked?: boolean;
   hasSystemPrompt?: boolean;
   onOpenPresets?: () => void;
   dispatchMode?: DispatchMode;
@@ -55,6 +58,9 @@ export const Composer = memo(function Composer({
   webSearch,
   onToggleWebSearch,
   webSearchLocked,
+  autoReview,
+  onToggleAutoReview,
+  autoReviewLocked,
   hasSystemPrompt,
   onOpenPresets,
   dispatchMode = 'start',
@@ -177,6 +183,20 @@ export const Composer = memo(function Composer({
             >
               <Globe size={13} />
               <span>Web</span>
+            </button>
+          )}
+
+          {onToggleAutoReview && (
+            <button
+              type="button"
+              className={`ag-chip-toggle${autoReview ? ' is-on' : ''}`}
+              disabled={autoReviewLocked}
+              onClick={onToggleAutoReview}
+              title={autoReview ? '完了前自動レビュー ON' : '完了前自動レビュー OFF'}
+              aria-pressed={Boolean(autoReview)}
+            >
+              <CheckCircle2 size={13} />
+              <span>レビュー</span>
             </button>
           )}
 

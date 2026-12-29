@@ -692,6 +692,26 @@ impl PiConnection {
             c
         };
 
+        if !session.auto_review {
+            cmd.env("PI_REVIEWER_DISABLE", "1");
+            if wsl {
+                let prev = std::env::var("WSLENV").unwrap_or_default();
+                let next = if prev.is_empty() {
+                    "PI_REVIEWER_DISABLE/u".to_string()
+                } else if prev
+                    .split(':')
+                    .any(|e| e == "PI_REVIEWER_DISABLE/u" || e == "PI_REVIEWER_DISABLE")
+                {
+                    prev
+                } else {
+                    format!("{prev}:PI_REVIEWER_DISABLE/u")
+                };
+                cmd.env("WSLENV", next);
+            }
+        } else {
+            cmd.env_remove("PI_REVIEWER_DISABLE");
+        }
+
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

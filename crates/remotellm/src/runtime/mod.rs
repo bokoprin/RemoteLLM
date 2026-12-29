@@ -209,6 +209,7 @@ impl Runtime {
             "kind": session.kind,
             "pinned": session.pinned,
             "webSearch": session.web_search,
+            "autoReview": session.auto_review,
             "systemPrompt": session.system_prompt,
         })
     }

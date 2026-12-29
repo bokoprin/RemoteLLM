@@ -57,6 +57,7 @@ export function App() {
   const [welcomeDraft, setWelcomeDraft] = useState('');
   const [selectedModel, setSelectedModel] = useState<{ provider: string; id: string } | null>(null);
   const [welcomeWebSearch, setWelcomeWebSearch] = useState(true);
+  const [welcomeAutoReview, setWelcomeAutoReview] = useState(false);
   const [welcomeSystemPrompt, setWelcomeSystemPrompt] = useState('');
   const [dispatchMode, setDispatchMode] = useState<DispatchMode>('start');
   const [mutating, setMutating] = useState(false);
@@ -660,6 +661,8 @@ export function App() {
                       onManageModels={() => setModelsModalOpen(true)}
                       webSearch={welcomeWebSearch}
                       onToggleWebSearch={() => setWelcomeWebSearch(v => !v)}
+                      autoReview={welcomeAutoReview}
+                      onToggleAutoReview={mode === 'coding' ? () => setWelcomeAutoReview(v => !v) : undefined}
                       hasSystemPrompt={Boolean(welcomeSystemPrompt.trim())}
                       onOpenPresets={() => setPresetModalOpen(true)}
                       placeholder={mode === 'chat' ? 'メッセージを入力...' : '作業内容を指示...'}
@@ -676,6 +679,7 @@ export function App() {
                             title: titleText,
                             autoTitle: true,
                             webSearch: welcomeWebSearch,
+                            autoReview: mode === 'coding' ? welcomeAutoReview : false,
                             systemPrompt: welcomeSystemPrompt,
                             ...(models.length ? { provider: welcomeProvider, model: welcomeModelId } : {}),
                           });
@@ -796,6 +800,22 @@ export function App() {
                         await refreshHome(true);
                       });
                     }}
+                    autoReview={activeSession.autoReview}
+                    autoReviewLocked={activeBusy || !connected || !home.control || mutating}
+                    onToggleAutoReview={
+                      activeSession.kind !== 'chat'
+                        ? () => {
+                            void runAction(async () => {
+                              await sendMutation(`/api/session/${activeSession.id}/metadata`, {
+                                title: activeSession.title,
+                                archived: activeSession.archived,
+                                autoReview: !activeSession.autoReview,
+                              });
+                              await refreshHome(true);
+                            });
+                          }
+                        : undefined
+                    }
                     hasSystemPrompt={Boolean(activeSession.systemPrompt?.trim())}
                     onOpenPresets={() => setPresetModalOpen(true)}
                     onManageModels={home.control ? () => setModelsModalOpen(true) : undefined}

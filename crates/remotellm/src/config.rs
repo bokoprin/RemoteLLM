@@ -48,7 +48,7 @@ pub struct NetworkTarget {
     pub port: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GpuConfig {
     #[serde(default)]
@@ -69,7 +69,13 @@ pub struct GpuConfig {
     #[serde(default)]
     pub network: Option<NetworkTarget>,
     #[serde(default)]
+    pub fallback_network: Option<NetworkTarget>,
+    #[serde(default)]
+    pub wol_ssh_targets: Vec<String>,
+    #[serde(default)]
     pub shutdown_ssh_target: Option<String>,
+    #[serde(default)]
+    pub fallback_shutdown_ssh_target: Option<String>,
     #[serde(default = "default_deadline_ms")]
     pub deadline_ms: u64,
 }
@@ -165,8 +171,9 @@ fn parse_gpu(mut gpu: GpuConfig, require_wake_fields: bool) -> Result<GpuConfig,
     if !(1000..=900_000).contains(&gpu.deadline_ms) {
         return Err("GPU 起動の待機時間が無効です。".to_string());
     }
-    if let Some(ref ssh) = gpu.shutdown_ssh_target {
-        let valid = ssh.split_once('@').map(|(user, host)| {
+fn is_valid_ssh_target(ssh: &str) -> bool {
+    ssh.split_once('@')
+        .map(|(user, host)| {
             let ub = user.as_bytes();
             let hb = host.as_bytes();
             !ub.is_empty()
@@ -176,9 +183,23 @@ fn parse_gpu(mut gpu: GpuConfig, require_wake_fields: bool) -> Result<GpuConfig,
                 && hb[0].is_ascii_alphanumeric()
                 && hb[hb.len() - 1].is_ascii_alphanumeric()
                 && hb.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
-        }).unwrap_or(false);
-        if !valid {
+        })
+        .unwrap_or(false)
+}
+
+    if let Some(ref ssh) = gpu.shutdown_ssh_target {
+        if !is_valid_ssh_target(ssh) {
             return Err("GPU の電源停止用 SSH 接続先は user@hostname 形式で指定してください。".to_string());
+        }
+    }
+    if let Some(ref ssh) = gpu.fallback_shutdown_ssh_target {
+        if !is_valid_ssh_target(ssh) {
+            return Err("GPU の代替電源停止用 SSH 接続先は user@hostname 形式で指定してください。".to_string());
+        }
+    }
+    for ssh in &gpu.wol_ssh_targets {
+        if !is_valid_ssh_target(ssh) {
+            return Err("WoL 中継用 SSH 接続先は user@hostname 形式で指定してください。".to_string());
         }
     }
     Ok(gpu)

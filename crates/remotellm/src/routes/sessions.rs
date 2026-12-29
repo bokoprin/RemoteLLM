@@ -417,6 +417,7 @@ pub async fn api_session_create(
     let auto_title = i64::from(data.get("autoTitle").and_then(|v| v.as_bool()) == Some(true));
     let pinned = i64::from(data.get("pinned").and_then(|v| v.as_bool()) == Some(true));
     let web_search = i64::from(data.get("webSearch").and_then(|v| v.as_bool()) != Some(false));
+    let auto_review = i64::from(data.get("autoReview").and_then(|v| v.as_bool()) == Some(true));
     let system_prompt = data
         .get("systemPrompt")
         .and_then(|v| v.as_str())
@@ -428,7 +429,7 @@ pub async fn api_session_create(
         "kind": kind, "project": project_id, "title": title,
         "provider": chosen_provider, "model": chosen_model,
         "autoTitle": auto_title, "pinned": pinned,
-        "webSearch": web_search, "systemPrompt": system_prompt,
+        "webSearch": web_search, "autoReview": auto_review, "systemPrompt": system_prompt,
     });
     let out = state.store.idempotent_request(
         &device,
@@ -440,13 +441,13 @@ pub async fn api_session_create(
             state.store.with_conn(|conn| {
                 let _ = conn
                     .prepare_cached(
-                        "INSERT INTO sessions(id,project,title,state,updated,provider,model,auto_title,kind,pinned,web_search,system_prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                        "INSERT INTO sessions(id,project,title,state,updated,provider,model,auto_title,kind,pinned,web_search,system_prompt,auto_review) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     )
                     .unwrap()
                     .execute(params![
                         &id, &project_id, &title, "idle", stamp(),
                         &chosen_provider, &chosen_model, auto_title,
-                        kind, pinned, web_search, &system_prompt
+                        kind, pinned, web_search, &system_prompt, auto_review
                     ]);
             });
             state.store.bump_version();
@@ -644,17 +645,23 @@ pub async fn api_session_post(
                     .get("webSearch")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(session.web_search);
+                let next_review = data
+                    .get("autoReview")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(session.auto_review);
                 let next_prompt = data
                     .get("systemPrompt")
                     .and_then(|v| v.as_str())
                     .filter(|s| s.len() <= 4000 && !s.contains('\0'))
                     .map(|s| s.trim().to_string())
                     .unwrap_or_else(|| session.system_prompt.clone());
-                if (next_web != session.web_search || next_prompt != session.system_prompt)
+                if (next_web != session.web_search
+                    || next_review != session.auto_review
+                    || next_prompt != session.system_prompt)
                     && is_active_state(&session.state)
                 {
                     return Err(Problem::conflict(
-                        "実行中は Web 検索やシステムプロンプトを変更できません。",
+                        "実行中は Web 検索・完了前レビュー・システムプロンプトを変更できません。",
                     ));
                 }
                 let auto_title = if title != session.title {
@@ -665,12 +672,12 @@ pub async fn api_session_post(
                 state.store.with_conn(|conn| {
                     let _ = conn
                         .prepare_cached(
-                            "UPDATE sessions SET title=?,archived=?,provider=?,model=?,auto_title=?,pinned=?,web_search=?,system_prompt=?,updated=? WHERE id=?",
+                            "UPDATE sessions SET title=?,archived=?,provider=?,model=?,auto_title=?,pinned=?,web_search=?,system_prompt=?,auto_review=?,updated=? WHERE id=?",
                         )
                         .unwrap()
                         .execute(params![
                             &title, i64::from(archived), &next_provider, &next_model, auto_title,
-                            i64::from(next_pinned), i64::from(next_web), &next_prompt, stamp(), &session.id
+                            i64::from(next_pinned), i64::from(next_web), &next_prompt, i64::from(next_review), stamp(), &session.id
                         ]);
                 });
                 state.store.bump_version();

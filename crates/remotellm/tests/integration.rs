@@ -889,6 +889,7 @@ async fn test_10_11_12_gpu_ssh_stop_and_unknown_handling() {
         network: None,
         shutdown_ssh_target: Some("operator@gpu.test".into()),
         deadline_ms: 2000,
+        ..Default::default()
     };
 
     let app = Fixture::start(
@@ -1027,6 +1028,7 @@ async fn test_14_and_15_wake_relay_coalesce_ready_and_timeout() {
         network: None,
         shutdown_ssh_target: None,
         deadline_ms: 2000,
+        ..Default::default()
     };
 
     let app = Fixture::start(
@@ -1371,4 +1373,173 @@ async fn test_18_lan_access_allows_private_ip_and_mdns_rejects_external_and_admi
         .await
         .unwrap();
     assert_eq!(bad_origin_post.status(), 403);
+}
+
+#[tokio::test]
+async fn auto_review_defaults_off_and_toggles_via_metadata() {
+    let app = Fixture::start(
+        Role::Dev,
+        None,
+        None,
+        AppOptions {
+            launcher: Some(FakeLauncher::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let folder = safe_directory(&app.dir.path().to_string_lossy()).unwrap();
+    let project = register_project(&app.state.store, &folder, &folder, "work").unwrap();
+    let (_, browser) = app
+        .login("Phone", DeviceScopes { manage: false, control: true, wake: false, projects: Some(json!([project])) })
+        .await;
+
+    // Default autoReview is false
+    let (status, created) = app
+        .post("/api/session", &browser, cmd(json!({ "project": project, "title": "default off" })), &[])
+        .await;
+    assert_eq!(status, 201, "{created}");
+    let id1 = created["target"].as_str().unwrap().to_string();
+
+    // Explicit autoReview: true
+    let (status, created2) = app
+        .post(
+            "/api/session",
+            &browser,
+            cmd(json!({ "project": project, "title": "explicit on", "autoReview": true })),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 201, "{created2}");
+    let id2 = created2["target"].as_str().unwrap().to_string();
+
+    let (_, home) = app.get("/api/home", &browser, &[]).await;
+    let sessions = home["sessions"].as_array().unwrap();
+    let s1 = sessions.iter().find(|s| s["id"] == id1).unwrap();
+    let s2 = sessions.iter().find(|s| s["id"] == id2).unwrap();
+    assert_eq!(s1["autoReview"], false);
+    assert_eq!(s2["autoReview"], true);
+
+    // Toggle id1 to true via metadata
+    let (status, body) = app
+        .post(
+            &format!("/api/session/{id1}/metadata"),
+            &browser,
+            cmd(json!({ "title": "default off", "archived": false, "autoReview": true })),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+
+    let (_, home) = app.get("/api/home", &browser, &[]).await;
+    let s1 = home["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id1).unwrap();
+    assert_eq!(s1["autoReview"], true);
+
+    // Toggle id1 back to false via metadata
+    let (status, body) = app
+        .post(
+            &format!("/api/session/{id1}/metadata"),
+            &browser,
+            cmd(json!({ "title": "default off", "archived": false, "autoReview": false })),
+            &[],
+        )
+        .await;
+    assert_eq!(status, 202, "{body}");
+
+    let (_, home) = app.get("/api/home", &browser, &[]).await;
+    let s1 = home["sessions"].as_array().unwrap().iter().find(|s| s["id"] == id1).unwrap();
+    assert_eq!(s1["autoReview"], false);
+}
+
+#[tokio::test]
+async fn test_gpu_wol_ssh_relay_and_fallback_shutdown() {
+    let calls: Arc<Mutex<Vec<(String, Vec<String>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let probes = Arc::new(AtomicUsize::new(0));
+    let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let calls_c = Arc::clone(&calls);
+    let probes_c = Arc::clone(&probes);
+    let stopped_ssh = Arc::clone(&stopped);
+    let stopped_chk = Arc::clone(&stopped);
+
+    let backend = Arc::new(FakePower {
+        probe_fn: Box::new(move || {
+            let n = probes_c.fetch_add(1, Ordering::AcqRel);
+            if n == 0 {
+                ("unreachable".into(), "停止中".into())
+            } else {
+                ("ready".into(), "推論可能".into())
+            }
+        }),
+        wol_fn: Box::new(|| Err("local udp unavailable".into())),
+        ssh_fn: Box::new(move |prog, args| {
+            if args.last().map(|s| s == "sudo -n /sbin/poweroff").unwrap_or(false) {
+                stopped_ssh.store(true, Ordering::Release);
+            }
+            calls_c.lock().push((prog.to_string(), args.to_vec()));
+            Ok(())
+        }),
+        check_ssh_fn: Box::new(move |host, port| {
+            assert_eq!(port, 22);
+            !stopped_chk.load(Ordering::Acquire) && host == "100.102.35.51"
+        }),
+    });
+
+    let gpu = GpuConfig {
+        mac: "D8:43:AE:12:D1:4E".into(),
+        broadcast: "192.168.10.255".into(),
+        model: "test-model".into(),
+        api_base: "http://127.0.0.1:18080/v1".into(),
+        network: Some(remotellm::config::NetworkTarget {
+            host: "192.168.10.20".into(),
+            port: 22,
+        }),
+        fallback_network: Some(remotellm::config::NetworkTarget {
+            host: "100.102.35.51".into(),
+            port: 22,
+        }),
+        wol_ssh_targets: vec!["shinsuke@100.107.150.122".into()],
+        shutdown_ssh_target: Some("shinsuke@192.168.10.20".into()),
+        fallback_shutdown_ssh_target: Some("shinsuke@100.102.35.51".into()),
+        deadline_ms: 2000,
+        ..Default::default()
+    };
+
+    let app = Fixture::start(
+        Role::Dev,
+        None,
+        Some(gpu),
+        AppOptions {
+            power_backend: Some(backend),
+            fast_power_intervals: true,
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let (_, pc) = app.login("PC", DeviceScopes { manage: true, control: true, wake: true, projects: None }).await;
+    assert_eq!(app.post("/api/power/start", &pc, cmd(json!({ "confirm": true })), &[]).await.0, 202);
+    eventually("power start uses wol ssh relay to reach ready", || async {
+        app.get("/api/home", &pc, &[]).await.1["power"]["phase"] == "ready"
+    })
+    .await;
+
+    assert_eq!(app.post("/api/power/stop", &pc, cmd(json!({ "confirm": true })), &[]).await.0, 202);
+    eventually("power stop waits after fallback shutdown", || async {
+        let p = &app.get("/api/home", &pc, &[]).await.1["power"];
+        p["phase"] == "timeout" || p["phase"] == "unreachable"
+    })
+    .await;
+
+    let recorded = calls.lock().clone();
+    assert!(
+        recorded.iter().any(|(prog, args)| prog == "ssh"
+            && args.iter().any(|a| a == "shinsuke@100.107.150.122")
+            && args.last().map(|s| s.contains("D843AE12D14E 192.168.10.255")).unwrap_or(false)),
+        "expected WoL via DS223j SSH, got {recorded:?}"
+    );
+    assert!(
+        recorded.iter().any(|(prog, args)| prog == "ssh"
+            && args.iter().any(|a| a == "shinsuke@100.102.35.51")
+            && args.last().map(|s| s == "sudo -n /sbin/poweroff").unwrap_or(false)),
+        "expected fallback shutdown SSH target, got {recorded:?}"
+    );
 }
